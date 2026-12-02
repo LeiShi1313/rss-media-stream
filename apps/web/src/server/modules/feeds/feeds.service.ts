@@ -10,7 +10,8 @@ import { listItems } from "../items/items.service.js";
 import type { ItemQueryInput } from "../items/items.schemas.js";
 import { matchParsedReleaseForItem } from "../media/releaseMatcher.js";
 import { evaluateAutoDownloadsForItem } from "../subscriptions/subscriptionAutomation.js";
-import { fetchFeedXml } from "./feedFetch.js";
+import { recordFeedPoll, type PollWindow } from "./feedPollLog.js";
+import { FeedFetchError, fetchFeedXml } from "./feedFetch.js";
 import type { CreateFeedInput, PatchFeedInput } from "./feeds.schemas.js";
 import {
   normalizeFeedItem,
@@ -63,11 +64,13 @@ const parserOptions = {
   }
 } satisfies ConstructorParameters<typeof Parser>[0];
 
+const feedCounts = { _count: { select: { items: true, gaps: { where: { status: "OPEN" } } } } } as const;
+
 export async function listFeeds(tenantId: string): Promise<FeedDto[]> {
   const feeds = await prisma.rssFeed.findMany({
     where: { tenantId, deletedAt: null },
     orderBy: { createdAt: "desc" },
-    include: { _count: { select: { items: true } } }
+    include: feedCounts
   });
 
   return feeds.map(serializeFeed);
@@ -79,7 +82,7 @@ export async function getFeed(
 ): Promise<FeedDto> {
   const feed = await prisma.rssFeed.findFirst({
     where: { id: feedId, tenantId, deletedAt: null },
-    include: { _count: { select: { items: true } } }
+    include: feedCounts
   });
 
   if (!feed) throw notFound("Feed");
@@ -124,7 +127,7 @@ export async function updateFeed(input: {
       pollIntervalSeconds: input.patch.pollIntervalSeconds,
       enabled: input.patch.enabled
     },
-    include: { _count: { select: { items: true } } }
+    include: feedCounts
   });
 
   return serializeFeed(feed);
@@ -160,6 +163,7 @@ export async function refreshFeed(
   ctx: TenantJobContext,
   options: FeedRefreshOptions = {}
 ): Promise<FeedRefreshResult> {
+  const startedAt = new Date();
   const feed = await prisma.rssFeed.findFirst({
     where: {
       id: feedId,
@@ -171,13 +175,25 @@ export async function refreshFeed(
   });
   if (!feed) return emptyRefreshResult();
 
+  const result = emptyRefreshResult();
+  const poll: PollWindow = {
+    startedAt,
+    outcome: "FAILED",
+    errorCode: null,
+    httpStatus: null,
+    minSiteTorrentId: null,
+    maxSiteTorrentId: null,
+    createdIds: new Set(),
+    containsPreviousItem: false
+  };
   try {
-    if (!feed.encryptedUrl) return emptyRefreshResult();
+    if (!feed.encryptedUrl) return result;
     const url = decryptAead(feed.encryptedUrl);
     const xml = await fetchFeedXml(url, feedRequestHeaders(feed.encryptedRequestHeadersJson));
+    poll.errorCode = "XML_PARSE";
     const parsed = await createParser().parseString(xml);
     const items = parsed.items ?? [];
-    const result = emptyRefreshResult();
+    poll.errorCode = null;
     const changedItemIds: string[] = [];
     let firstError: string | undefined;
 
@@ -190,7 +206,14 @@ export async function refreshFeed(
         }
 
         const upserted = await upsertNormalizedRssItem({ tenantId: ctx.tenantId, feedId, item });
+        const { siteTorrentId } = upserted;
+        if (siteTorrentId !== null) {
+          if (poll.minSiteTorrentId === null || siteTorrentId < poll.minSiteTorrentId) poll.minSiteTorrentId = siteTorrentId;
+          if (poll.maxSiteTorrentId === null || siteTorrentId > poll.maxSiteTorrentId) poll.maxSiteTorrentId = siteTorrentId;
+        }
+        if (!upserted.created && !poll.createdIds.has(upserted.itemId)) poll.containsPreviousItem = true;
         if (upserted.created) {
+          poll.createdIds.add(upserted.itemId);
           changedItemIds.push(upserted.itemId);
           result.created += 1;
         } else if (upserted.updated) {
@@ -212,16 +235,21 @@ export async function refreshFeed(
     }
 
     const lastError = result.failed ? `${result.failed} of ${items.length} items failed: ${firstError}` : null;
-    if (lastError && result.failed === items.length) throw new Error(lastError);
+    if (lastError && result.failed === items.length) {
+      poll.errorCode = "ITEMS_FAILED";
+      throw new Error(lastError);
+    }
+    poll.outcome = items.length === 0 ? "EMPTY" : result.failed ? "PARTIAL" : "OK";
 
     const lastPolledAt = new Date();
     await prisma.rssFeed.update({
       where: { id_tenantId: { id: feedId, tenantId: ctx.tenantId } },
       data: {
-        consecutiveFailures: 0,
+        ...(poll.outcome !== "EMPTY" && { consecutiveFailures: 0 }),
+        ...(result.created > 0 && { lastNewItemAt: lastPolledAt }),
         lastPolledAt,
         nextAttemptAt: nextFeedAttemptAt(lastPolledAt, feed.pollIntervalSeconds),
-        lastError
+        lastError: poll.outcome === "EMPTY" ? "Feed returned no items" : lastError
       }
     });
 
@@ -237,27 +265,34 @@ export async function refreshFeed(
       result.enrichment = enrichment;
       result.subscriptions = subscriptions;
     }
-
-    publishTenantEvent({
-      tenantId: ctx.tenantId,
-      type: "feed.refresh",
-      data: { feedId, ...result }
-    });
-
-    return result;
   } catch (error) {
+    poll.outcome = "FAILED";
+    if (error instanceof FeedFetchError) {
+      poll.errorCode = error.code;
+      poll.httpStatus = error.httpStatus ?? null;
+    }
     const message = redactSecrets(error instanceof Error ? error.message : String(error));
     const failedAt = new Date();
     await prisma.rssFeed.update({
       where: { id_tenantId: { id: feedId, tenantId: ctx.tenantId } },
       data: {
         consecutiveFailures: { increment: 1 },
+        ...(result.created > 0 && { lastNewItemAt: failedAt }),
         nextAttemptAt: nextAttemptAfterFailure(failedAt, feed.consecutiveFailures + 1, feed.pollIntervalSeconds),
         lastError: message
       }
     });
     throw badGateway(`RSS refresh failed: ${message}`);
+  } finally {
+    await recordFeedPoll(feed, poll, result);
   }
+
+  publishTenantEvent({
+    tenantId: ctx.tenantId,
+    type: "feed.refresh",
+    data: { feedId, ...result }
+  });
+  return result;
 }
 
 function nextFeedAttemptAt(from: Date, pollIntervalSeconds: number) {
@@ -446,9 +481,11 @@ function serializeFeed(feed: {
   enabled: boolean;
   pollIntervalSeconds: number;
   lastPolledAt: Date | null;
+  lastNewItemAt: Date | null;
+  consecutiveFailures: number;
   lastError: string | null;
   deletedAt?: Date | null;
-  _count: { items: number };
+  _count: { items: number; gaps: number };
 }): FeedDto {
   return {
     id: feed.id,
@@ -458,6 +495,9 @@ function serializeFeed(feed: {
     enabled: feed.enabled,
     pollIntervalSeconds: feed.pollIntervalSeconds,
     lastPolledAt: feed.lastPolledAt?.toISOString() ?? null,
+    lastNewItemAt: feed.lastNewItemAt?.toISOString() ?? null,
+    consecutiveFailures: feed.consecutiveFailures,
+    openGapCount: feed._count.gaps,
     lastError: feed.lastError ? redactSecrets(feed.lastError) : null,
     deletedAt: feed.deletedAt?.toISOString() ?? null,
     itemCount: feed._count.items

@@ -59,7 +59,7 @@ describe("fetchFeedXml", () => {
     const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 404 }));
     const sleep = vi.fn();
     await expect(fetchFeedXml(url, {}, { fetch, sleep })).rejects.toMatchObject({
-      message: "Status code 404", status: 404
+      message: "Status code 404", code: "HTTP_404", httpStatus: 404
     });
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(sleep).not.toHaveBeenCalled();
@@ -68,9 +68,37 @@ describe("fetchFeedXml", () => {
   it("stops after three network errors without exposing the private URL", async () => {
     const fetch = vi.fn().mockRejectedValue(new Error(`Network error at ${url}`));
     const sleep = vi.fn();
-    await expect(fetchFeedXml(url, {}, { fetch, sleep })).rejects.toThrow(/^Feed request failed$/);
+    await expect(fetchFeedXml(url, {}, { fetch, sleep })).rejects.toMatchObject({ code: "NETWORK", message: "Feed request failed (NETWORK)" });
     expect(fetch).toHaveBeenCalledTimes(3);
     expect(sleep.mock.calls).toEqual([[1000], [3000]]);
+  });
+
+  it("reports the final HTTP failure after retries", async () => {
+    const fetch = vi.fn().mockRejectedValueOnce(new Error(url)).mockResolvedValue(new Response(null, { status: 503 }));
+    await expect(fetchFeedXml(url, {}, { fetch, sleep: vi.fn() })).rejects.toMatchObject({
+      code: "HTTP_503", httpStatus: 503, message: "Status code 503"
+    });
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ["ECONNREFUSED", "ECONNREFUSED"], ["ENOTFOUND", "ENOTFOUND"],
+    ["lowercase", "NETWORK"], ["A".repeat(41), "NETWORK"]
+  ])("only reports a safe cause code from the last attempt (%s)", async (code, expected) => {
+    const error = Object.assign(new Error(`request at ${url}`), {
+      code: "UND_ERR_SOCKET", cause: { code, message: `failed at ${url}` }
+    });
+    const fetch = vi.fn().mockResolvedValueOnce(new Response(null, { status: 503 })).mockRejectedValue(error);
+    await expect(fetchFeedXml(url, {}, { fetch, sleep: vi.fn() })).rejects.toMatchObject({
+      code: expected, message: `Feed request failed (${expected})`, httpStatus: undefined
+    });
+  });
+
+  it.each(["TimeoutError", "AbortError"])("classifies %s without exposing the request", async (name) => {
+    const fetch = vi.fn().mockRejectedValue(new DOMException(url, name));
+    await expect(fetchFeedXml(url, {}, { fetch, sleep: vi.fn() })).rejects.toMatchObject({
+      code: "TIMEOUT", message: "Feed request failed (TIMEOUT)"
+    });
   });
 
   it("retries when the timeout fires during the body read", async () => {

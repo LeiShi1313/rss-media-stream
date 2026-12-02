@@ -100,7 +100,7 @@ describe("upsertNormalizedRssItem", () => {
 
   it("creates a parsed RSS item without storing raw payloads", async () => {
     await expect(ingest({ ...item, infoHash: undefined })).resolves.toEqual({
-      itemId: "item-1", created: true, updated: false, releaseChanged: true
+      itemId: "item-1", siteTorrentId: 10n, created: true, updated: false, releaseChanged: true
     });
 
     const { data } = mocks.prisma.rssItem.create.mock.calls[0][0];
@@ -126,7 +126,7 @@ describe("upsertNormalizedRssItem", () => {
     mocks.prisma.rssItem.findUnique.mockResolvedValue(await previouslyIngested());
 
     await expect(ingest({ ...item, publishDate: new Date(item.publishDate) })).resolves.toEqual({
-      itemId: "item-1", created: false, updated: false, releaseChanged: false
+      itemId: "item-1", siteTorrentId: 10n, created: false, updated: false, releaseChanged: false
     });
 
     expect(mocks.prisma.rssItem.findUnique).toHaveBeenCalledTimes(1);
@@ -164,7 +164,7 @@ describe("upsertNormalizedRssItem", () => {
     const row = await previouslyIngested(noId);
     expect(row).toMatchObject({ siteTorrentId: null, sourceUrl: null });
     mocks.prisma.rssItem.findUnique.mockResolvedValue(row);
-    await expect(ingest(noId)).resolves.toMatchObject({ updated: false });
+    await expect(ingest(noId)).resolves.toMatchObject({ updated: false, siteTorrentId: null });
     expect(mocks.prisma.rssItem.update).not.toHaveBeenCalled();
     expect(mocks.prisma.rssItem.create).not.toHaveBeenCalled();
   });
@@ -177,7 +177,7 @@ describe("upsertNormalizedRssItem", () => {
   ] as const)("writes only the item when its %s changes", async (_field, change) => {
     mocks.prisma.rssItem.findUnique.mockResolvedValue(await previouslyIngested());
     await expect(ingest({ ...item, ...change })).resolves.toEqual({
-      itemId: "item-1", created: false, updated: true, releaseChanged: false
+      itemId: "item-1", siteTorrentId: 10n, created: false, updated: true, releaseChanged: false
     });
 
     expect(mocks.prisma.rssItem.update).toHaveBeenCalledTimes(1);
@@ -221,7 +221,7 @@ describe("upsertNormalizedRssItem", () => {
   it("updates the parsed release and invalidates prior matches when the title changes", async () => {
     mocks.prisma.rssItem.findUnique.mockResolvedValue(await previouslyIngested());
     await expect(ingest({ ...item, rawTitle: "Other Movie 2024 1080p WEB-DL H.264-GROUP" })).resolves.toEqual({
-      itemId: "item-1", created: false, updated: true, releaseChanged: true
+      itemId: "item-1", siteTorrentId: 10n, created: false, updated: true, releaseChanged: true
     });
 
     expect(mocks.prisma.rssItem.update.mock.calls[0][0].data.parsedRelease).toMatchObject({

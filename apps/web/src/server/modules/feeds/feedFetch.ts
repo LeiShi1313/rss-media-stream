@@ -3,10 +3,19 @@ import { setTimeout as sleep } from "node:timers/promises";
 export const FEED_FETCH_TIMEOUT_MS = 20_000;
 export const FEED_FETCH_RETRY_DELAYS_MS = [1000, 3000] as const;
 
-class FeedHttpError extends Error {
-  constructor(readonly status: number) {
-    super(`Status code ${status}`);
+export class FeedFetchError extends Error {
+  constructor(readonly code: string, readonly httpStatus?: number) {
+    super(httpStatus === undefined ? `Feed request failed (${code})` : `Status code ${httpStatus}`);
   }
+}
+
+function networkErrorCode(error: unknown) {
+  if (!error || typeof error !== "object") return "NETWORK";
+  if ("name" in error && (error.name === "TimeoutError" || error.name === "AbortError")) return "TIMEOUT";
+  const cause = "cause" in error ? error.cause : null;
+  const causeCode = cause && typeof cause === "object" && "code" in cause ? cause.code : undefined;
+  const code = causeCode ?? ("code" in error ? error.code : undefined);
+  return typeof code === "string" && /^[A-Z][A-Z0-9_]{2,39}$/.test(code) ? code : "NETWORK";
 }
 
 function decodeFeed(body: ArrayBuffer, contentType: string | null) {
@@ -41,16 +50,16 @@ export async function fetchFeedXml(
       });
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
-        throw new FeedHttpError(response.status);
+        throw new FeedFetchError(`HTTP_${response.status}`, response.status);
       }
       return decodeFeed(await response.arrayBuffer(), response.headers.get("content-type"));
     } catch (error) {
-      if (error instanceof FeedHttpError) {
-        const retryable = error.status === 408 || error.status === 429 || (error.status >= 500 && error.status < 600);
+      if (error instanceof FeedFetchError && error.httpStatus !== undefined) {
+        const retryable = error.httpStatus === 408 || error.httpStatus === 429 || (error.httpStatus >= 500 && error.httpStatus < 600);
         if (!retryable || attempt === FEED_FETCH_RETRY_DELAYS_MS.length) throw error;
       } else if (attempt === FEED_FETCH_RETRY_DELAYS_MS.length) {
         // Fetch errors can include the private URL, including when reading the body.
-        throw new Error("Feed request failed");
+        throw new FeedFetchError(networkErrorCode(error));
       }
     }
     await delay(FEED_FETCH_RETRY_DELAYS_MS[attempt]);

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   prisma: {
+    feedPollLog: { deleteMany: vi.fn() },
     rssItem: { findMany: vi.fn() },
     rssFeed: {
       findMany: vi.fn(),
@@ -132,6 +133,7 @@ describe("feed worker scheduling", () => {
 
 it("keeps polling every 30 seconds while the startup enrichment pass is still running", async () => {
   vi.useFakeTimers();
+  const intervals = vi.spyOn(globalThis, "setInterval");
   vi.spyOn(console, "log").mockImplementation(() => {});
   mocks.prisma.rssFeed.findMany.mockResolvedValue([]);
   let finishEnrichment!: (items: never[]) => void;
@@ -139,7 +141,14 @@ it("keeps polling every 30 seconds while the startup enrichment pass is still ru
     finishEnrichment = resolve;
   })).mockResolvedValue([]);
 
+  const now = new Date("2026-12-01T12:00:00Z");
+  vi.setSystemTime(now);
   await import("../src/worker/index.js");
+  expect(mocks.prisma.feedPollLog.deleteMany).toHaveBeenCalledExactlyOnceWith({
+    where: { startedAt: { lt: new Date("2026-11-01T12:00:00Z") } }
+  });
+  const pruneInterval = intervals.mock.calls.find(([, period]) => period === 6 * 60 * 60 * 1000);
+  expect(pruneInterval).toBeDefined();
   expect(mocks.prisma.rssFeed.findMany).toHaveBeenCalledTimes(1);
   expect(mocks.prisma.rssItem.findMany).toHaveBeenCalledTimes(1);
   await vi.advanceTimersByTimeAsync(60_000);
@@ -151,4 +160,9 @@ it("keeps polling every 30 seconds while the startup enrichment pass is still ru
   await vi.advanceTimersByTimeAsync(12_000);
   expect(mocks.backfillMissingRatings).toHaveBeenCalledTimes(2);
   expect(mocks.prisma.rssItem.findMany).toHaveBeenCalledTimes(2);
+  vi.setSystemTime(new Date("2026-12-01T18:00:00Z"));
+  await pruneInterval![0]();
+  expect(mocks.prisma.feedPollLog.deleteMany).toHaveBeenLastCalledWith({
+    where: { startedAt: { lt: new Date("2026-11-01T18:00:00Z") } }
+  });
 });

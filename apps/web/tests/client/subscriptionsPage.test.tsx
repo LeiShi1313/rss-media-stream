@@ -205,6 +205,9 @@ function makeFeed(): FeedDto {
     pollIntervalSeconds: 300,
     enabled: true,
     lastPolledAt: null,
+    lastNewItemAt: null,
+    consecutiveFailures: 0,
+    openGapCount: 0,
     lastError: null,
     deletedAt: null,
     itemCount: 1

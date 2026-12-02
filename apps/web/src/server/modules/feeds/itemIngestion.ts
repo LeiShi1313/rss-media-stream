@@ -48,6 +48,7 @@ export type NormalizedRssItem = {
 
 export type UpsertNormalizedRssItemResult = {
   itemId: string;
+  siteTorrentId: bigint | null;
   created: boolean;
   updated: boolean;
   releaseChanged: boolean;
@@ -130,6 +131,7 @@ export async function upsertNormalizedRssItem(input: {
 
     return {
       itemId: createdItem.id,
+      siteTorrentId: next.siteTorrentId,
       created: true,
       updated: false,
       releaseChanged: true
@@ -139,7 +141,7 @@ export async function upsertNormalizedRssItem(input: {
   const previousRelease = existing.parsedRelease;
   const releaseChanged = !previousRelease || parsedReleaseChanged(previousRelease, release);
   if (!releaseChanged && !rssItemChanged(existing, next)) {
-    return { itemId: existing.id, created: false, updated: false, releaseChanged: false };
+    return { itemId: existing.id, siteTorrentId: next.siteTorrentId, created: false, updated: false, releaseChanged: false };
   }
 
   const releaseData = releaseChanged ? parsedReleaseData(release) : undefined;
@@ -162,7 +164,7 @@ export async function upsertNormalizedRssItem(input: {
 
   return {
     itemId: existing.id,
-    created: false,
+    siteTorrentId: next.siteTorrentId,    created: false,
     updated: true,
     releaseChanged
   };

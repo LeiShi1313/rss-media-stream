@@ -1,6 +1,7 @@
 import { redactSecrets } from "@rss-media/shared/redact";
 import { loadConfig } from "../server/config.js";
 import { prisma } from "../server/db.js";
+import { pruneFeedPollLogs } from "../server/modules/feeds/feedPollLog.js";
 import { matchParsedReleaseForItem } from "../server/modules/media/releaseMatcher.js";
 import { evaluateAutoDownloadsForItem } from "../server/modules/subscriptions/subscriptionAutomation.js";
 import { pollDueFeeds } from "./feedWorker.js";
@@ -74,6 +75,10 @@ const enrichmentTick = scheduledLoop("Media enrichment", async () => {
   await backfillMissingRatings(config);
 });
 
+const pruneTick = scheduledLoop("Feed poll log pruning", () => pruneFeedPollLogs(new Date()));
+
+setInterval(pruneTick, 6 * 60 * 60 * 1000);
+void pruneTick();
 setInterval(pollTick, 30_000);
 setInterval(enrichmentTick, Math.max(10, config.pollIntervalSeconds / 5) * 1000);
 void pollTick();
