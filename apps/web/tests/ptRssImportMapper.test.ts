@@ -59,12 +59,7 @@ describe("mapPtRssJoinedItem", () => {
         source: "mongo_item_douban"
       }
     ]);
-    expect(result.value.rawPayload).toMatchObject({
-      source: "pt_rss",
-      mongoId: { id: "160093", site: "chdbits.co" },
-      visited: expect.any(Object),
-      item: expect.any(Object)
-    });
+    expect(result.value).not.toHaveProperty("rawPayload");
   });
 
   it("accepts HDBits-style RSS links where the main link is the torrent download URL", () => {

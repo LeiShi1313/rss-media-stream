@@ -174,8 +174,7 @@ async function importPtRssBatch(input: {
     const upserted = await upsertNormalizedRssItem({
       tenantId: input.options.tenantId,
       feedId: input.options.feedId,
-      item: mapped.value.item,
-      rawPayload: mapped.value.rawPayload
+      item: mapped.value.item
     });
     if (upserted.created) input.summary.created += 1;
     if (upserted.updated) input.summary.updated += 1;

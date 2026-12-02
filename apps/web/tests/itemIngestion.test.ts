@@ -1,3 +1,5 @@
+import type { NormalizedRssItem } from "../src/server/modules/feeds/itemIngestion.js";
+import { decryptAead, encryptAead, hmacSecret } from "../src/server/secrets.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -26,7 +28,7 @@ const {
 } = await import("../src/server/modules/feeds/itemIngestion.js");
 
 beforeEach(() => {
-  vi.clearAllMocks();
+  vi.resetAllMocks();
 });
 
 describe("normalizeFeedItem", () => {
@@ -64,90 +66,167 @@ describe("normalizeFeedItem", () => {
 });
 
 describe("upsertNormalizedRssItem", () => {
-  it("creates a parsed RSS item when no existing identifier matches", async () => {
+  const item = {
+    rawTitle: "Example Movie 2024 1080p WEB-DL H.264-GROUP",
+    torrentUrl: "https://tracker.example/download.php?id=10",
+    sourceUrl: "https://tracker.example/details.php?id=10",
+    guid: "guid-1",
+    infoHash: "a".repeat(40),
+    publishDate: new Date("2026-06-24T10:00:00Z"),
+    sizeBytes: 123456n
+  };
+
+  function ingest(next: NormalizedRssItem = item) {
+    return upsertNormalizedRssItem({ tenantId: "tenant-1", feedId: "feed-1", item: next });
+  }
+
+  beforeEach(() => {
     mocks.prisma.rssItem.findUnique.mockResolvedValue(null);
     mocks.prisma.rssItem.findFirst.mockResolvedValue(null);
     mocks.prisma.rssItem.create.mockResolvedValue({ id: "item-1" });
-
-    await expect(upsertNormalizedRssItem({
-      tenantId: "tenant-1",
-      feedId: "feed-1",
-      item: {
-        rawTitle: "Example Movie 2024 1080p WEB-DL H.264-GROUP",
-        torrentUrl: "https://tracker.example/download.php?id=10",
-        sourceUrl: "https://tracker.example/details.php?id=10",
-        guid: "guid-1",
-        publishDate: new Date("2026-06-24T10:00:00Z"),
-        sizeBytes: 123456n
-      },
-      rawPayload: { title: "Example Movie 2024 1080p WEB-DL H.264-GROUP" }
-    })).resolves.toEqual({
-      itemId: "item-1",
-      created: true,
-      updated: false,
-      releaseChanged: true
-    });
-
-    expect(mocks.prisma.rssItem.create).toHaveBeenCalledWith({
-      data: expect.objectContaining({
-        tenantId: "tenant-1",
-        feedId: "feed-1",
-        rawTitle: "Example Movie 2024 1080p WEB-DL H.264-GROUP",
-        dedupeKeyType: "RELEASE_SIGNATURE",
-        parseStatus: "PARSED",
-        parsedRelease: {
-          create: expect.objectContaining({
-            title: "Example Movie",
-            year: 2024,
-            mediaType: "MOVIE"
-          })
-        }
-      }),
-      select: { id: true }
-    });
   });
 
-  it("invalidates previous matches when an existing parsed release changes", async () => {
-    mocks.prisma.rssItem.findUnique.mockResolvedValue({ id: "item-1" });
-    mocks.prisma.parsedRelease.findUnique.mockResolvedValue({
-      id: "release-1",
-      title: "Old Title",
-      providerSearchTitles: [],
-      year: 2023,
-      mediaType: "MOVIE",
-      season: null,
-      episode: null,
-      episodeEnd: null,
-      resolution: 1080,
-      quality: "1080p",
-      source: "WEB-DL",
-      codec: "H.264",
-      audio: null,
-      releaseGroup: "GROUP",
-      parseConfidence: 0.9
-    });
-    mocks.prisma.rssItem.update.mockResolvedValue({ id: "item-1" });
+  async function previouslyIngested(previous: NormalizedRssItem = item) {
+    await ingest(previous);
+    const { data } = mocks.prisma.rssItem.create.mock.calls[0][0];
+    vi.clearAllMocks();
+    return {
+      ...data,
+      id: "item-1",
+      firstSeenAt: previous.firstSeenAt ?? new Date("2026-06-25"),
+      parsedRelease: { ...data.parsedRelease.create, id: "release-1" }
+    };
+  }
 
-    await expect(upsertNormalizedRssItem({
+  it("creates a parsed RSS item without storing raw payloads", async () => {
+    await expect(ingest({ ...item, infoHash: undefined })).resolves.toEqual({
+      itemId: "item-1", created: true, updated: false, releaseChanged: true
+    });
+
+    const { data } = mocks.prisma.rssItem.create.mock.calls[0][0];
+    expect(data).toMatchObject({
       tenantId: "tenant-1",
       feedId: "feed-1",
-      item: {
-        rawTitle: "Example Movie 2024 1080p WEB-DL H.264-GROUP",
-        torrentUrl: "https://tracker.example/download.php?id=10",
-        sourceUrl: "https://tracker.example/details.php?id=10"
-      },
-      rawPayload: { title: "Example Movie 2024 1080p WEB-DL H.264-GROUP" }
-    })).resolves.toEqual({
-      itemId: "item-1",
-      created: false,
-      updated: true,
-      releaseChanged: true
+      rawTitle: item.rawTitle,
+      dedupeKeyType: "RELEASE_SIGNATURE",
+      parseStatus: "PARSED",
+      parsedRelease: { create: { title: "Example Movie", year: 2024, mediaType: "MOVIE" } }
+    });
+    expect(data).not.toHaveProperty("rawJsonEncrypted");
+    expect(data).not.toHaveProperty("rawJsonRedacted");
+  });
+
+  it("skips an unchanged item in one lookup even with different torrent URL ciphertext", async () => {
+    const previous = await previouslyIngested();
+    const ciphertext = encryptAead(item.torrentUrl);
+    expect(ciphertext).not.toBe(previous.encryptedTorrentUrl);
+    mocks.prisma.rssItem.findUnique.mockResolvedValue({ ...previous, encryptedTorrentUrl: ciphertext });
+
+    await expect(ingest({ ...item, publishDate: new Date(item.publishDate) })).resolves.toEqual({
+      itemId: "item-1", created: false, updated: false, releaseChanged: false
     });
 
+    expect(mocks.prisma.rssItem.findUnique).toHaveBeenCalledTimes(1);
+    const { select } = mocks.prisma.rssItem.findUnique.mock.calls[0][0];
+    expect(select).toMatchObject({ parsedRelease: { select: { title: true } }, linkHash: true });
+    expect(select).not.toHaveProperty("encryptedTorrentUrl");
+    expect(mocks.prisma.rssItem.findFirst).not.toHaveBeenCalled();
+    expect(mocks.prisma.parsedRelease.findUnique).not.toHaveBeenCalled();
+    expect(mocks.prisma.rssItem.create).not.toHaveBeenCalled();
+    expect(mocks.prisma.rssItem.update).not.toHaveBeenCalled();
+    expect(mocks.invalidateMatchesForParsedRelease).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["size", { sizeBytes: 789n }],
+    ["publication date", { publishDate: new Date("2025-01-01") }],
+    ["source URL", { sourceUrl: "https://tracker.example/details.php?id=11" }],
+    ["imported first-seen date", { firstSeenAt: new Date("2024-01-01") }]
+  ] as const)("writes only the item when its %s changes", async (_field, change) => {
+    mocks.prisma.rssItem.findUnique.mockResolvedValue(await previouslyIngested());
+    await expect(ingest({ ...item, ...change })).resolves.toEqual({
+      itemId: "item-1", created: false, updated: true, releaseChanged: false
+    });
+
+    expect(mocks.prisma.rssItem.update).toHaveBeenCalledTimes(1);
+    const { data } = mocks.prisma.rssItem.update.mock.calls[0][0];
+    if ("sourceUrl" in change) {
+      expect(decryptAead(data.encryptedSourceUrl)).toBe(change.sourceUrl);
+    } else {
+      expect(data).toMatchObject(change);
+    }
+    expect(data).not.toHaveProperty("parsedRelease");
+    expect(data).not.toHaveProperty("rawJsonEncrypted");
+    expect(data).not.toHaveProperty("rawJsonRedacted");
+    expect(mocks.invalidateMatchesForParsedRelease).not.toHaveBeenCalled();
+  });
+
+  it("skips a write when a poll omits the stored size and publication date", async () => {
+    mocks.prisma.rssItem.findUnique.mockResolvedValue(await previouslyIngested({ ...item, sizeBytes: 123n }));
+
+    await expect(ingest({ ...item, sizeBytes: undefined, publishDate: undefined })).resolves.toMatchObject({
+      updated: false, releaseChanged: false
+    });
+    expect(mocks.prisma.rssItem.update).not.toHaveBeenCalled();
+  });
+
+  it("fills a missing stored size when a poll supplies it", async () => {
+    const previous = await previouslyIngested();
+    mocks.prisma.rssItem.findUnique.mockResolvedValue({ ...previous, sizeBytes: null });
+
+    await expect(ingest({ ...item, sizeBytes: 123n })).resolves.toMatchObject({ updated: true, releaseChanged: false });
+    expect(mocks.prisma.rssItem.update).toHaveBeenCalledTimes(1);
+    expect(mocks.prisma.rssItem.update.mock.calls[0][0].data.sizeBytes).toBe(123n);
+  });
+
+  it("preserves omitted size and publication date when the source URL changes", async () => {
+    mocks.prisma.rssItem.findUnique.mockResolvedValue(await previouslyIngested());
+
+    await expect(ingest({ ...item, sizeBytes: undefined, publishDate: undefined, sourceUrl: undefined }))
+      .resolves.toMatchObject({ updated: true, releaseChanged: false });
+    const { data } = mocks.prisma.rssItem.update.mock.calls[0][0];
+    expect(data.encryptedSourceUrl).toBeNull();
+    expect(data.sizeBytes).toBeUndefined();
+    expect(data.publishDate).toBeUndefined();
+  });
+
+  it("updates the parsed release and invalidates prior matches when the title changes", async () => {
+    mocks.prisma.rssItem.findUnique.mockResolvedValue(await previouslyIngested());
+    await expect(ingest({ ...item, rawTitle: "Other Movie 2024 1080p WEB-DL H.264-GROUP" })).resolves.toEqual({
+      itemId: "item-1", created: false, updated: true, releaseChanged: true
+    });
+
+    expect(mocks.prisma.rssItem.update.mock.calls[0][0].data.parsedRelease).toMatchObject({
+      upsert: { create: { title: "Other Movie" }, update: { title: "Other Movie" } }
+    });
+    expect(mocks.invalidateMatchesForParsedRelease).toHaveBeenCalledTimes(1);
     expect(mocks.invalidateMatchesForParsedRelease).toHaveBeenCalledWith({
       tenantId: "tenant-1",
       parsedReleaseId: "release-1",
       staleReason: "parsed_release_changed"
+    });
+  });
+
+  it("creates a missing parsed release for an otherwise unchanged item", async () => {
+    mocks.prisma.rssItem.findUnique.mockResolvedValue({ ...await previouslyIngested(), parsedRelease: null });
+    await expect(ingest()).resolves.toMatchObject({ updated: true, releaseChanged: true });
+    expect(mocks.prisma.rssItem.update.mock.calls[0][0].data.parsedRelease).toMatchObject({
+      upsert: { create: { title: "Example Movie" } }
+    });
+    expect(mocks.invalidateMatchesForParsedRelease).not.toHaveBeenCalled();
+  });
+
+  it("updates the dedupe key of an item found by its link hash", async () => {
+    const previous = await previouslyIngested({ ...item, infoHash: undefined, guid: undefined });
+    mocks.prisma.rssItem.findFirst.mockResolvedValue(previous);
+    await expect(ingest({ ...item, guid: undefined })).resolves.toMatchObject({ updated: true, releaseChanged: false });
+
+    const lookup = mocks.prisma.rssItem.findFirst.mock.calls[0][0];
+    expect(lookup.where.OR).toContainEqual({ linkHash: previous.linkHash });
+    expect(lookup.select).toEqual(mocks.prisma.rssItem.findUnique.mock.calls[0][0].select);
+    expect(mocks.prisma.rssItem.update.mock.calls[0][0]).toMatchObject({
+      where: { id_tenantId: { id: previous.id, tenantId: "tenant-1" } },
+      data: { dedupeKeyType: "INFO_HASH", dedupeKeyHash: hmacSecret(item.infoHash), releaseSignature: null }
     });
   });
 });

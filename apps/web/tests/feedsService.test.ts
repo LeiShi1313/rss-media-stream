@@ -15,9 +15,14 @@ const mocks = vi.hoisted(() => ({
   invalidateMatchesForParsedRelease: vi.fn(),
   matchParsedReleaseForItem: vi.fn(),
   evaluateAutoDownloadsForItem: vi.fn(),
+  upsertNormalizedRssItem: vi.fn(),
   parseURL: vi.fn()
 }));
 
+vi.mock(import("../src/server/modules/feeds/itemIngestion.js"), async (importOriginal) => ({
+  ...await importOriginal(),
+  upsertNormalizedRssItem: mocks.upsertNormalizedRssItem
+}));
 vi.mock("rss-parser", () => ({
   default: class MockParser {
     parseURL = mocks.parseURL;
@@ -165,6 +170,25 @@ describe("feed service deletion", () => {
         deletedAt: null,
         encryptedUrl: { not: null }
       }
+    });
+  });
+});
+
+describe("feed refresh counters", () => {
+  it("counts all unchanged items without reporting updates", async () => {
+    mocks.prisma.rssFeed.findFirst.mockResolvedValue({
+      id: "feed-1",
+      encryptedUrl: encryptAead("https://example.invalid/rss"),
+      pollIntervalSeconds: 300
+    });
+    mocks.parseURL.mockResolvedValue({ items: [1, 2].map((id) => ({
+      title: `Movie ${id}`,
+      enclosure: { url: `https://example.invalid/${id}.torrent` }
+    })) });
+    mocks.upsertNormalizedRssItem.mockResolvedValue({ created: false, updated: false, releaseChanged: false });
+
+    await expect(refreshFeed("feed-1", { tenantId: "tenant-1", actor: "worker" })).resolves.toMatchObject({
+      created: 0, updated: 0, changed: 0, unchanged: 2, skipped: 0
     });
   });
 });

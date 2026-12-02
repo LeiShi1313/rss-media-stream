@@ -190,21 +190,20 @@ export async function refreshFeed(
       const upserted = await upsertNormalizedRssItem({
         tenantId: ctx.tenantId,
         feedId,
-        item,
-        rawPayload: raw
+        item
       });
 
       if (upserted.created) {
         changedItemIds.push(upserted.itemId);
         created += 1;
-      } else {
+      } else if (upserted.updated) {
+        updated += 1;
         if (upserted.releaseChanged) {
           changedItemIds.push(upserted.itemId);
           changed += 1;
-        } else {
-          unchanged += 1;
         }
-        updated += 1;
+      } else {
+        unchanged += 1;
       }
     }
 

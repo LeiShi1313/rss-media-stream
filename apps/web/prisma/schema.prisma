@@ -276,7 +276,9 @@ model RssItem {
   encryptedSourceUrl  String?                     @db.Text
   publishDate         DateTime?
   sizeBytes           BigInt?
+  /// Deprecated. No longer written. Retained until an approved cleanup.
   rawJsonEncrypted    String?                     @db.Text
+  /// Deprecated. No longer written. Retained until an approved cleanup.
   rawJsonRedacted     Json?
   parseStatus         ParseStatus                 @default(PENDING)
   parseConfidence     Float                       @default(0)
