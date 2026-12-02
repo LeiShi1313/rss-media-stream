@@ -246,6 +246,7 @@ model RssFeed {
   enabled                     Boolean   @default(true)
   lastPolledAt                DateTime?
   nextAttemptAt               DateTime?
+  consecutiveFailures         Int       @default(0)
   lastError                   String?
   deletedAt                   DateTime?
   createdAt                   DateTime  @default(now())

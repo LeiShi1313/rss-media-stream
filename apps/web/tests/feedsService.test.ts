@@ -16,16 +16,18 @@ const mocks = vi.hoisted(() => ({
   matchParsedReleaseForItem: vi.fn(),
   evaluateAutoDownloadsForItem: vi.fn(),
   upsertNormalizedRssItem: vi.fn(),
-  parseURL: vi.fn()
+  fetchFeedXml: vi.fn(),
+  parseString: vi.fn()
 }));
 
 vi.mock(import("../src/server/modules/feeds/itemIngestion.js"), async (importOriginal) => ({
   ...await importOriginal(),
   upsertNormalizedRssItem: mocks.upsertNormalizedRssItem
 }));
+vi.mock("../src/server/modules/feeds/feedFetch.js", () => ({ fetchFeedXml: mocks.fetchFeedXml }));
 vi.mock("rss-parser", () => ({
   default: class MockParser {
-    parseURL = mocks.parseURL;
+    parseString = mocks.parseString;
   }
 }));
 vi.mock("../src/server/db.js", () => ({ prisma: mocks.prisma }));
@@ -47,17 +49,20 @@ const {
   createFeed,
   deleteFeed,
   listFeeds,
+  nextAttemptAfterFailure,
   refreshFeed
 } = await import("../src/server/modules/feeds/feeds.service.js");
 const { encryptAead } = await import("../src/server/secrets.js");
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  mocks.parseURL.mockResolvedValue({ items: [] });
+  vi.resetAllMocks();
+  mocks.fetchFeedXml.mockResolvedValue("<rss/>");
+  mocks.parseString.mockResolvedValue({ items: [] });
 });
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 describe("feed service deletion", () => {
@@ -159,7 +164,8 @@ describe("feed service deletion", () => {
       updated: 0,
       changed: 0,
       unchanged: 0,
-      skipped: 0
+      skipped: 0,
+      failed: 0
     });
 
     expect(mocks.prisma.rssFeed.findFirst).toHaveBeenCalledWith({
@@ -181,7 +187,7 @@ describe("feed refresh counters", () => {
       encryptedUrl: encryptAead("https://example.invalid/rss"),
       pollIntervalSeconds: 300
     });
-    mocks.parseURL.mockResolvedValue({ items: [1, 2].map((id) => ({
+    mocks.parseString.mockResolvedValue({ items: [1, 2].map((id) => ({
       title: `Movie ${id}`,
       enclosure: { url: `https://example.invalid/${id}.torrent` }
     })) });
@@ -194,27 +200,38 @@ describe("feed refresh counters", () => {
 });
 
 describe("feed refresh scheduling", () => {
-  it("advances the next attempt after a successful refresh", async () => {
-    const now = new Date("2026-08-10T12:00:00.000Z");
+  const now = new Date("2026-08-10T12:00:00.000Z");
+  const url = "https://example.invalid/rss";
+  const ctx = { tenantId: "tenant-1", actor: { userId: "user-1" } };
+  const config = {} as never;
+  const items = [1, 2, 3].map((id) => ({
+    title: `Movie ${id}`,
+    enclosure: { url: `https://example.invalid/${id}.torrent` }
+  }));
+
+  beforeEach(() => {
     vi.useFakeTimers();
     vi.setSystemTime(now);
     mocks.prisma.rssFeed.findFirst.mockResolvedValue({
       id: "feed-1",
       tenantId: "tenant-1",
-      encryptedUrl: encryptAead("https://example.invalid/rss"),
-      encryptedRequestHeadersJson: null,
-      pollIntervalSeconds: 300
+      encryptedUrl: encryptAead(url),
+      encryptedRequestHeadersJson: encryptAead(JSON.stringify({ "user-agent": "Test Agent" })),
+      pollIntervalSeconds: 300,
+      consecutiveFailures: 1
     });
-    mocks.prisma.rssFeed.update.mockResolvedValue({ id: "feed-1" });
+    mocks.parseString.mockResolvedValue({ items });
+  });
 
-    await refreshFeed("feed-1", {
-      tenantId: "tenant-1",
-      actor: "worker"
-    });
-
+  it("advances the next attempt and clears prior failures for an empty feed", async () => {
+    mocks.parseString.mockResolvedValue({ items: [] });
+    await refreshFeed("feed-1", ctx);
+    expect(mocks.fetchFeedXml).toHaveBeenCalledWith(url, { "User-Agent": "Test Agent" });
+    expect(mocks.parseString).toHaveBeenCalledWith("<rss/>");
     expect(mocks.prisma.rssFeed.update).toHaveBeenCalledWith({
       where: { id_tenantId: { id: "feed-1", tenantId: "tenant-1" } },
       data: {
+        consecutiveFailures: 0,
         lastPolledAt: now,
         nextAttemptAt: new Date("2026-08-10T12:05:00.000Z"),
         lastError: null
@@ -222,31 +239,77 @@ describe("feed refresh scheduling", () => {
     });
   });
 
-  it("advances the next attempt without changing last success after a failure", async () => {
-    const now = new Date("2026-08-10T12:00:00.000Z");
-    vi.useFakeTimers();
-    vi.setSystemTime(now);
-    mocks.prisma.rssFeed.findFirst.mockResolvedValue({
-      id: "feed-1",
-      tenantId: "tenant-1",
-      encryptedUrl: encryptAead("https://example.invalid/rss"),
-      encryptedRequestHeadersJson: null,
-      pollIntervalSeconds: 300
-    });
-    mocks.parseURL.mockRejectedValueOnce(new Error("upstream failed"));
-    mocks.prisma.rssFeed.update.mockResolvedValue({ id: "feed-1" });
+  it("continues after a bad item and schedules the normal interval", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.upsertNormalizedRssItem
+      .mockResolvedValueOnce({ created: true, itemId: "item-1" })
+      .mockRejectedValueOnce(new Error("bad item?passkey=secret"))
+      .mockResolvedValueOnce({ created: true, itemId: "item-3" });
 
-    await expect(refreshFeed("feed-1", {
-      tenantId: "tenant-1",
-      actor: "worker"
-    })).rejects.toThrow("RSS refresh failed: upstream failed");
+    await expect(refreshFeed("feed-1", ctx)).resolves.toMatchObject({ created: 2, failed: 1 });
+    expect(log).toHaveBeenCalledWith("Item ingestion failed for feed feed-1", "bad item?passkey=[REDACTED]");
+    expect(mocks.prisma.rssFeed.update).toHaveBeenCalledWith(expect.objectContaining({
+      data: {
+        consecutiveFailures: 0,
+        lastPolledAt: now,
+        nextAttemptAt: new Date("2026-08-10T12:05:00.000Z"),
+        lastError: "1 of 3 items failed: bad item?passkey=[REDACTED]"
+      }
+    }));
+  });
 
+  it.each(["fetch", "parse", "all items"])("backs off without changing last success after %s failure", async (failure) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    let message = "upstream failed";
+    if (failure === "fetch") mocks.fetchFeedXml.mockRejectedValue(new Error(message));
+    if (failure === "parse") mocks.parseString.mockRejectedValue(new Error(message));
+    if (failure === "all items") {
+      mocks.upsertNormalizedRssItem.mockRejectedValueOnce(new Error("first error")).mockRejectedValue(new Error("later error"));
+      message = "3 of 3 items failed: first error";
+    }
+
+    await expect(refreshFeed("feed-1", ctx)).rejects.toThrow(`RSS refresh failed: ${message}`);
     expect(mocks.prisma.rssFeed.update).toHaveBeenCalledWith({
       where: { id_tenantId: { id: "feed-1", tenantId: "tenant-1" } },
       data: {
-        nextAttemptAt: new Date("2026-08-10T12:05:00.000Z"),
-        lastError: "upstream failed"
+        consecutiveFailures: { increment: 1 },
+        nextAttemptAt: nextAttemptAfterFailure(now, 2, 300),
+        lastError: message
       }
     });
+  });
+
+  it("queues new and release-changed items when inline enrichment is disabled", async () => {
+    mocks.upsertNormalizedRssItem
+      .mockResolvedValueOnce({ created: true, itemId: "item-1" })
+      .mockResolvedValueOnce({ updated: true, releaseChanged: true, itemId: "item-2" })
+      .mockResolvedValueOnce({ updated: true, releaseChanged: false, itemId: "item-3" });
+    const result = await refreshFeed("feed-1", ctx, { config, enrichInline: false });
+    expect(result.enrichment).toEqual({ attempted: 0, matched: 0, unmatched: 0, queued: 2, failed: 0, reasons: {} });
+    expect(result.subscriptions).toEqual({ evaluatedItems: 0, downloadJobsCreated: 0, failed: 0 });
+    expect(mocks.matchParsedReleaseForItem).not.toHaveBeenCalled();
+    expect(mocks.evaluateAutoDownloadsForItem).not.toHaveBeenCalled();
+    expect(mocks.publishTenantEvent).toHaveBeenCalledWith({
+      tenantId: ctx.tenantId, type: "feed.refresh", data: { feedId: "feed-1", ...result }
+    });
+  });
+
+  it("enriches and evaluates subscriptions inline by default", async () => {
+    mocks.parseString.mockResolvedValue({ items: items.slice(0, 1) });
+    mocks.upsertNormalizedRssItem.mockResolvedValue({ created: true, itemId: "item-1" });
+    mocks.matchParsedReleaseForItem.mockResolvedValue({ status: "MATCHED" });
+    mocks.evaluateAutoDownloadsForItem.mockResolvedValue([{ id: "job-1" }]);
+
+    const result = await refreshFeed("feed-1", ctx, { config });
+    expect(mocks.matchParsedReleaseForItem).toHaveBeenCalledWith({ tenantId: ctx.tenantId, itemId: "item-1", config });
+    expect(mocks.evaluateAutoDownloadsForItem).toHaveBeenCalledWith({ tenantId: ctx.tenantId, itemId: "item-1", config });
+    expect(result.enrichment).toMatchObject({ attempted: 1, matched: 1, queued: 0 });
+    expect(result.subscriptions).toEqual({ evaluatedItems: 1, downloadJobsCreated: 1, failed: 0 });
+  });
+
+  it.each([
+    [1, 300, 60], [2, 300, 120], [3, 300, 240], [4, 300, 300], [10, 86400, 3600]
+  ])("schedules failure %i at interval %i after %i seconds", (failures, interval, seconds) => {
+    expect(nextAttemptAfterFailure(now, failures, interval)).toEqual(new Date(now.getTime() + seconds * 1000));
   });
 });
