@@ -177,8 +177,10 @@ export type CandidateInput = {
   } | null;
 };
 
-export type RuleDecision = {
-  accepted: boolean;
+export type RuleDecision = (
+  | { accepted: true }
+  | { accepted: false; stage: "identity" | "filter" }
+) & {
   reason: string;
   ruleSnapshot?: Record<string, unknown>;
 };

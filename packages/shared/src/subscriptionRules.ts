@@ -39,6 +39,8 @@ export class SubscriptionRuleValidationError extends Error {
   }
 }
 
+type RejectionStage = Extract<RuleDecision, { accepted: false }>["stage"];
+
 export function evaluateSubscriptionRule(
   rule: SubscriptionRuleInput,
   candidate: CandidateInput
@@ -46,19 +48,20 @@ export function evaluateSubscriptionRule(
   const normalized = normalizeRule(rule);
 
   if (normalized.feedIds.length > 0 && !matchesFeed(normalized.feedIds, candidate.feedId)) {
-    return reject("feed does not match subscription", normalized);
+    return reject("feed does not match subscription", normalized, "identity");
   }
 
+  let stage: RejectionStage = "identity";
   if (normalized.mode === "MEDIA_TITLE") {
     if (!candidate.activeMatch || candidate.activeMatch.status !== "MATCHED") {
-      return reject("release has no active matched media title", normalized);
+      return reject("release has no active matched media title", normalized, "identity");
     }
 
     if (
       candidate.activeMatch.source === "AUTO" &&
       candidate.activeMatch.confidence < AUTO_DOWNLOAD_CONFIDENCE_THRESHOLD
     ) {
-      return reject("metadata match confidence is below auto-download threshold", normalized);
+      return reject("metadata match confidence is below auto-download threshold", normalized, "identity");
     }
 
     if (
@@ -66,14 +69,14 @@ export function evaluateSubscriptionRule(
       normalized.mediaType !== "UNKNOWN" &&
       candidate.activeMatch.mediaTitle.mediaType !== normalized.mediaType
     ) {
-      return reject("media type does not match", normalized);
+      return reject("media type does not match", normalized, "identity");
     }
 
     if (
       normalized.mediaTitleId &&
       candidate.activeMatch.mediaTitle.id !== normalized.mediaTitleId
     ) {
-      return reject("media title does not match subscription", normalized);
+      return reject("media title does not match subscription", normalized, "identity");
     }
 
     if (
@@ -83,7 +86,7 @@ export function evaluateSubscriptionRule(
         normalized.selectedProvider
       )
     ) {
-      return reject("selected provider title does not match subscription", normalized);
+      return reject("selected provider title does not match subscription", normalized, "identity");
     }
 
     for (const filter of normalized.linkedProviders) {
@@ -92,12 +95,16 @@ export function evaluateSubscriptionRule(
           sameProviderIdentity(title, filter)
         )
       ) {
-        return reject("linked provider title does not match subscription", normalized);
+        return reject("linked provider title does not match subscription", normalized, "identity");
       }
     }
 
+    if (normalized.mediaTitleId || normalized.selectedProvider || normalized.linkedProviders.length > 0) {
+      stage = "filter";
+    }
+
     for (const filter of normalized.providerRatings) {
-      const ratingDecision = evaluateProviderRatingFilter(candidate, filter, normalized);
+      const ratingDecision = evaluateProviderRatingFilter(candidate, filter, normalized, stage);
       if (ratingDecision) return ratingDecision;
     }
   } else if (
@@ -105,19 +112,21 @@ export function evaluateSubscriptionRule(
     normalized.mediaType !== "UNKNOWN" &&
     candidate.release.mediaType !== normalized.mediaType
   ) {
-    return reject("media type does not match", normalized);
+    return reject("media type does not match", normalized, "identity");
   }
 
   if (!matchesTitleRegex(normalized.titleRegex, candidate.release.title, candidate.rawTitle)) {
-    return reject("title regex did not match", normalized);
+    return reject("title regex did not match", normalized, "identity");
   }
 
+  if (normalized.titleRegex) stage = "filter";
+
   if (!matchesRegex(normalized.includeRegex, candidate.rawTitle, true)) {
-    return reject("include regex did not match", normalized);
+    return reject("include regex did not match", normalized, stage);
   }
 
   if (matchesRegex(normalized.excludeRegex, candidate.rawTitle, false)) {
-    return reject("exclude regex matched", normalized);
+    return reject("exclude regex matched", normalized, stage);
   }
 
   const resolution =
@@ -125,94 +134,94 @@ export function evaluateSubscriptionRule(
       ? releaseResolution(candidate)
       : undefined;
   if (normalized.minResolution !== undefined) {
-    if (resolution === undefined) return reject("release resolution is missing", normalized);
+    if (resolution === undefined) return reject("release resolution is missing", normalized, stage);
     if (resolution < normalized.minResolution) {
-      return reject("resolution is below subscription minimum", normalized);
+      return reject("resolution is below subscription minimum", normalized, stage);
     }
   }
 
   if (normalized.maxResolution !== undefined) {
-    if (resolution === undefined) return reject("release resolution is missing", normalized);
+    if (resolution === undefined) return reject("release resolution is missing", normalized, stage);
     if (resolution > normalized.maxResolution) {
-      return reject("resolution is above subscription maximum", normalized);
+      return reject("resolution is above subscription maximum", normalized, stage);
     }
   }
 
   if (!matchesStringDimension(normalized.sources, candidate.release.source, normalizeSource)) {
-    return reject("source does not match subscription", normalized);
+    return reject("source does not match subscription", normalized, stage);
   }
 
   if (!matchesStringDimension(normalized.codecs, candidate.release.codec, normalizeCodec)) {
-    return reject("codec does not match subscription", normalized);
+    return reject("codec does not match subscription", normalized, stage);
   }
 
   if (!matchesStringDimension(normalized.audio, candidate.release.audio, normalizeAudio)) {
-    return reject("audio does not match subscription", normalized);
+    return reject("audio does not match subscription", normalized, stage);
   }
 
   const releaseGroup = normalizeReleaseGroup(candidate.release.releaseGroup);
   if (normalized.releaseGroupsInclude.length > 0) {
-    if (!releaseGroup) return reject("release group is missing", normalized);
+    if (!releaseGroup) return reject("release group is missing", normalized, stage);
     if (!normalized.releaseGroupsInclude.includes(releaseGroup)) {
-      return reject("release group is not included by subscription", normalized);
+      return reject("release group is not included by subscription", normalized, stage);
     }
   }
 
   if (releaseGroup && normalized.releaseGroupsExclude.includes(releaseGroup)) {
-    return reject("release group is excluded by subscription", normalized);
+    return reject("release group is excluded by subscription", normalized, stage);
   }
 
   const variant = normalizeReleaseVariant(candidate.release.variant);
   if (normalized.variantsInclude.length > 0) {
-    if (!variant) return reject("release variant is not included by subscription", normalized);
+    if (!variant) return reject("release variant is not included by subscription", normalized, stage);
     if (!normalized.variantsInclude.includes(variant)) {
-      return reject("release variant is not included by subscription", normalized);
+      return reject("release variant is not included by subscription", normalized, stage);
     }
   }
 
   if (variant && normalized.variantsExclude.includes(variant)) {
-    return reject("release variant is excluded by subscription", normalized);
+    return reject("release variant is excluded by subscription", normalized, stage);
   }
 
   const sizeBytes = normalizeOptionalBigInt(candidate.sizeBytes);
   if (normalized.minSizeBytes !== undefined) {
-    if (sizeBytes === undefined) return reject("release size is missing", normalized);
+    if (sizeBytes === undefined) return reject("release size is missing", normalized, stage);
     if (sizeBytes < normalized.minSizeBytes) {
-      return reject("release size is below subscription minimum", normalized);
+      return reject("release size is below subscription minimum", normalized, stage);
     }
   }
 
   if (normalized.maxSizeBytes !== undefined) {
-    if (sizeBytes === undefined) return reject("release size is missing", normalized);
+    if (sizeBytes === undefined) return reject("release size is missing", normalized, stage);
     if (sizeBytes > normalized.maxSizeBytes) {
-      return reject("release size is above subscription maximum", normalized);
+      return reject("release size is above subscription maximum", normalized, stage);
     }
   }
 
   if (isSeriesRuleOrRelease(normalized, candidate)) {
     if (!hasNumber(candidate.release.season)) {
-      return reject("series release lacks strict season and episode fields", normalized);
+      return reject("series release lacks strict season and episode fields", normalized, stage);
     }
     if (hasNumber(normalized.season) && candidate.release.season !== normalized.season) {
-      return reject("season does not match subscription", normalized);
+      return reject("season does not match subscription", normalized, stage);
     }
 
     if (!hasNumber(candidate.release.episode)) {
       if (!normalized.seasonPackAllowed || hasEpisodeRangeFilter(normalized)) {
-        return reject("series release lacks strict season and episode fields", normalized);
+        return reject("series release lacks strict season and episode fields", normalized, stage);
       }
     } else {
       if (
         hasNumber(normalized.episodeStart) &&
         candidate.release.episode < normalized.episodeStart
       ) {
-        return reject("episode is before subscription range", normalized);
+        return reject("episode is before subscription range", normalized, stage);
       }
       if (
         hasNumber(normalized.episodeEnd) &&
         candidate.release.episode > normalized.episodeEnd
       ) {
-        return reject("episode is after subscription range", normalized);
+        return reject("episode is after subscription range", normalized, stage);
       }
     }
   }
@@ -706,7 +715,8 @@ function sameProviderIdentity(
 function evaluateProviderRatingFilter(
   candidate: CandidateInput,
   filter: ProviderRatingFilter,
-  normalized: NormalizedSubscriptionRule
+  normalized: NormalizedSubscriptionRule,
+  stage: RejectionStage
 ): RuleDecision | undefined {
   const providerTitle = activeProviderTitles(candidate).find(
     (title) =>
@@ -715,22 +725,22 @@ function evaluateProviderRatingFilter(
   );
 
   if (!providerTitle || providerTitle.ratingValue == null || providerTitle.ratingScale == null) {
-    return reject("provider rating is missing", normalized);
+    return reject("provider rating is missing", normalized, stage);
   }
   if (providerTitle.ratingScale <= 0) {
-    return reject("provider rating scale is invalid", normalized);
+    return reject("provider rating scale is invalid", normalized, stage);
   }
   if (
     filter.minVoteCount != null &&
     (providerTitle.ratingVoteCount == null || providerTitle.ratingVoteCount < filter.minVoteCount)
   ) {
-    return reject("provider rating vote count is below subscription minimum", normalized);
+    return reject("provider rating vote count is below subscription minimum", normalized, stage);
   }
 
   const candidateScore = providerTitle.ratingValue / providerTitle.ratingScale;
   const threshold = filter.scale ? filter.value / filter.scale : filter.value;
   if (!compareRating(candidateScore, threshold, filter.comparison)) {
-    return reject("provider rating does not match subscription", normalized);
+    return reject("provider rating does not match subscription", normalized, stage);
   }
   return undefined;
 }
@@ -791,6 +801,6 @@ function optionalInt(value: unknown): number | undefined {
   return numeric;
 }
 
-function reject(reason: string, rule: NormalizedSubscriptionRule): RuleDecision {
-  return { accepted: false, reason, ruleSnapshot: serializeRuleSnapshot(rule) };
+function reject(reason: string, rule: NormalizedSubscriptionRule, stage: RejectionStage): RuleDecision {
+  return { accepted: false, reason, stage, ruleSnapshot: serializeRuleSnapshot(rule) };
 }
