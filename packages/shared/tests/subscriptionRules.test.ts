@@ -102,6 +102,7 @@ describe("evaluateSubscriptionRule", () => {
 
     expect(decision).toMatchObject({
       accepted: false,
+      stage: "identity",
       reason: "release has no active matched media title"
     });
   });
@@ -142,6 +143,7 @@ describe("evaluateSubscriptionRule", () => {
     expect(accepted.accepted).toBe(true);
     expect(rejected).toMatchObject({
       accepted: false,
+      stage: "identity",
       reason: "feed does not match subscription"
     });
   });
@@ -163,6 +165,7 @@ describe("evaluateSubscriptionRule", () => {
 
     expect(decision).toMatchObject({
       accepted: false,
+      stage: "identity",
       reason: "metadata match confidence is below auto-download threshold"
     });
   });
@@ -175,8 +178,45 @@ describe("evaluateSubscriptionRule", () => {
 
     expect(decision).toMatchObject({
       accepted: false,
+      stage: "identity",
       reason: "media title does not match subscription"
     });
+  });
+
+  it.each(["MEDIA_TITLE", "REGEX"] as const)("classifies a media type mismatch as identity in %s mode", (mode) => {
+    const decision = evaluateSubscriptionRule({ mode, mediaType: "TV_SERIES" }, candidate());
+
+    expect(decision).toMatchObject({
+      accepted: false,
+      stage: "identity",
+      reason: "media type does not match"
+    });
+  });
+
+  it.each([
+    [{ minResolution: 2160 }, "resolution is below subscription minimum"],
+    [{ releaseGroupsInclude: ["OTHER"] }, "release group is not included by subscription"],
+    [{ maxSizeBytes: 100 }, "release size is above subscription maximum"],
+    [{ episodeStart: 2 }, "episode is before subscription range"]
+  ] as const)("classifies %o as a filter after matching the media title", (rule, reason) => {
+    const release = candidate().release;
+    const decision = evaluateSubscriptionRule({ mediaTitleId: "media_1", ...rule }, candidate({
+      sizeBytes: 200,
+      release: { ...release, resolution: 1080, releaseGroup: "GRP", season: 1, episode: 1 }
+    }));
+
+    expect(decision).toMatchObject({ accepted: false, stage: "filter", reason });
+  });
+
+  it.each(["MEDIA_TITLE", "REGEX"] as const)("requires a title match before persisting other regex failures in %s mode", (mode) => {
+    const rule = { mode, mediaType: "MOVIE" as const, includeRegex: "BluRay" };
+    const rejection = { accepted: false, reason: "include regex did not match" };
+
+    expect(evaluateSubscriptionRule(rule, candidate())).toMatchObject({ ...rejection, stage: "identity" });
+    expect(evaluateSubscriptionRule({ ...rule, titleRegex: "Example" }, candidate()))
+      .toMatchObject({ ...rejection, stage: "filter" });
+    expect(evaluateSubscriptionRule({ ...rule, titleRegex: "Other" }, candidate()))
+      .toMatchObject({ accepted: false, reason: "title regex did not match", stage: "identity" });
   });
 
   it("rejects selected provider identity mismatches", () => {
@@ -193,6 +233,7 @@ describe("evaluateSubscriptionRule", () => {
 
     expect(decision).toMatchObject({
       accepted: false,
+      stage: "identity",
       reason: "selected provider title does not match subscription"
     });
   });
@@ -268,6 +309,7 @@ describe("evaluateSubscriptionRule", () => {
     expect(accepted.accepted).toBe(true);
     expect(rejected).toMatchObject({
       accepted: false,
+      stage: "identity",
       reason: "linked provider title does not match subscription"
     });
   });
@@ -329,6 +371,18 @@ describe("evaluateSubscriptionRule", () => {
       accepted: false,
       reason: "provider rating vote count is below subscription minimum"
     });
+  });
+
+  it("classifies rating failures using the media identity checked before the title regex", () => {
+    const rule = {
+      titleRegex: "Other",
+      providerRatings: [{ provider: "douban", comparison: "gte" as const, value: 0.7 }]
+    };
+    const rejection = { accepted: false, reason: "provider rating is missing" };
+
+    expect(evaluateSubscriptionRule(rule, candidate())).toMatchObject({ ...rejection, stage: "identity" });
+    expect(evaluateSubscriptionRule({ ...rule, mediaTitleId: "media_1" }, candidate()))
+      .toMatchObject({ ...rejection, stage: "filter" });
   });
 
   it("accepts normalized structured release dimensions", () => {

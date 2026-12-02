@@ -73,6 +73,9 @@ export async function evaluateAutoDownloadsForItem(input: {
     const decision = evaluateSubscriptionRule(normalizedRule, candidate);
 
     if (!decision.accepted) {
+      // Skip identity rejections because every item is evaluated against every subscription.
+      if (decision.stage === "identity") continue;
+
       await recordDecision({
         tenantId: input.tenantId,
         subscriptionId: subscription.id,
