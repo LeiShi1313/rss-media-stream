@@ -17,6 +17,7 @@ import {
   feedParamsSchema,
   patchFeedSchema
 } from "./feeds.schemas.js";
+import { getFeedHealth } from "./feedPollLog.js";
 import { itemQuerySchema } from "../items/items.schemas.js";
 
 export async function registerFeedRoutes(
@@ -52,6 +53,15 @@ export async function registerFeedRoutes(
     async (request) => {
       const params = parseParams(feedParamsSchema, request);
       return getFeed(request.tenantId!, params.feedId);
+    }
+  );
+
+  app.get(
+    "/api/feeds/:feedId/health",
+    { preHandler: requireTenantRole("VIEWER") },
+    async (request) => {
+      const { feedId } = parseParams(feedParamsSchema, request);
+      return getFeedHealth(request.tenantId!, feedId);
     }
   );
 

@@ -5,6 +5,7 @@ import {
   extractInfoHash,
   extractRssSourceUrl,
   extractRssTorrentUrl,
+  extractSiteTorrentId,
   isLikelyTorrentDownloadUrl,
   normalizeInfoHash,
   parseHumanSizeBytes,
@@ -131,5 +132,48 @@ describe("RSS item utilities", () => {
     expect(parseHumanSizeBytes("1.5 GB")).toBe(1610612736n);
     expect(parseHumanSizeBytes("422.63 MB")).toBe(443159674n);
     expect(parseHumanSizeBytes("unknown")).toBeUndefined();
+  });
+});
+
+describe("extractSiteTorrentId", () => {
+  it.each([
+    ["https://pt.btschool.club/download.php?id=123&passkey=k", "https://pt.btschool.club/details.php?id=99"],
+    ["https://hdsky.me/download.php?id=123&passkey=k&sign=s", "https://hdsky.me/details.php?id=99"],
+    ["https://hdsky.me/download.php?id=123&t=1700000000&sign=s", "https://hdsky.me/details.php?id=99"],
+    ["https://hdhome.org/download.php?id=123&downhash=h", "https://hdhome.org/details.php?id=99"],
+    ["https://ptsbao.club/download.php?downhash=h", "https://ptsbao.club/details.php?id=123"],
+    ["https://totheglory.im/rssdd.php?par=p&ssl=yes", "https://totheglory.im/details.php?id=123"],
+    ["https://pterclub.net/download.php?id=123&passkey=k", "https://pterclub.net/detailsgame.php?id=99"],
+    ["https://tjupt.org/download.php?id=123&passkey=k", "https://tjupt.org/details.php?id=99&hit=1"],
+    ["https://hdbits.org/download.php?id=123&passkey=k&source=rss", "https://www.imdb.com/title/tt1234567/"],
+    ["https://blutopia.cc/torrent/download/123.abcdef0123", "https://anon.to/?http://www.imdb.com/title/tt1234567"],
+    ["https://rss.m-team.cc/api/rss/dlv2?sign=s&t=1700000000&tid=123&uid=42", "https://kp.m-team.cc/detail/99"],
+    ["https://passthepopcorn.me/torrents.php?action=download&authkey=k&torrent_pass=p&id=123", "https://passthepopcorn.me/torrents.php?id=99"],
+    ["https://passthepopcorn.me/torrents.php?action=download&authkey=k&id=123", "http://www.imdb.com/title/tt1234567/"],
+    ["https://unit.example/torrents/download/123", null],
+    ["https://unit.example/torrents/download/123/file", null],
+    ["https://tracker.example/download.php?id=123&tid=9", null],
+    ["invalid", "https://kp.m-team.cc/detail/123"],
+    [null, "https://unit.example/torrents/123/"],
+    [null, "https://pterclub.net/detailsgame.php?id=123&source=browse"]
+  ])("extracts 123 from torrent %s and source %s", (torrent, source) => {
+    expect(extractSiteTorrentId(torrent, source)).toBe(123n);
+  });
+
+  it.each([
+    ["magnet:?xt=urn:btih:abcdef&tid=3", null],
+    ["not a URL", null],
+    ["https://tracker.example/download.php?id=12abc", null],
+    ["https://tracker.example/download.php?id=0", null],
+    ["https://tracker.example/download.php?id=1234567890123456789", null],
+    ["https://unit.example/torrent/download/123abc", null],
+    ["https://rss.m-team.cc/api/rss/dlv2?t=1700000000&uid=42", null],
+    [null, "https://passthepopcorn.me/torrents.php?id=5"]
+  ])("finds no torrent ID in %s or %s", (torrent, source) => {
+    expect(extractSiteTorrentId(torrent, source)).toBeUndefined();
+  });
+
+  it("keeps all 18 digits of a large ID", () => {
+    expect(extractSiteTorrentId(null, "https://unit.example/torrents/999999999999999999")).toBe(999999999999999999n);
   });
 });

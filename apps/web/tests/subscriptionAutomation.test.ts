@@ -104,6 +104,49 @@ describe("evaluateAutoDownloadsForItem", () => {
     }));
   });
 
+  it("skips writing history for an unrelated media title", async () => {
+    mocks.prisma.rssItem.findFirst.mockResolvedValue(rssItem({
+      parsedRelease: parsedRelease({ matches: [matchedMedia()] })
+    }));
+    mocks.prisma.subscription.findMany.mockResolvedValue([
+      subscription({ id: "other-show", mediaTitleId: "other-title", rule: rule({}) })
+    ]);
+
+    await expect(evaluateAutoDownloadsForItem({
+      tenantId: "tenant-1",
+      itemId: "item-1",
+      config
+    })).resolves.toEqual([]);
+
+    expect(mocks.prisma.subscriptionMatchDecision.create).not.toHaveBeenCalled();
+    expect(mocks.createDownloadJob).not.toHaveBeenCalled();
+  });
+
+  it("records one rejection when a matched release fails a filter", async () => {
+    mocks.prisma.rssItem.findFirst.mockResolvedValue(rssItem({
+      parsedRelease: parsedRelease({ matches: [matchedMedia()], resolution: 720 })
+    }));
+    mocks.prisma.subscription.findMany.mockResolvedValue([
+      subscription({ id: "matched-show", mediaTitleId: "media-title-1", rule: rule({ minResolution: 1080 }) })
+    ]);
+
+    await expect(evaluateAutoDownloadsForItem({
+      tenantId: "tenant-1",
+      itemId: "item-1",
+      config
+    })).resolves.toEqual([]);
+
+    expect(mocks.prisma.subscriptionMatchDecision.create).toHaveBeenCalledTimes(1);
+    expect(mocks.prisma.subscriptionMatchDecision.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        subscriptionId: "matched-show",
+        accepted: false,
+        reason: "resolution is below subscription minimum",
+        ruleSnapshot: expect.objectContaining({ mediaTitleId: "media-title-1", minResolution: 1080 })
+      })
+    });
+  });
+
   it("keeps subscription evaluation sequential in database return order", async () => {
     mocks.prisma.rssItem.findFirst.mockResolvedValue(rssItem({
       parsedRelease: parsedRelease({ matches: [] })
@@ -198,11 +241,12 @@ describe("evaluateAutoDownloadsForItem", () => {
     });
   });
 
-  it("persists acquisition and acceptance before dispatching the job", async () => {
+  it("skips an unrelated subscription and persists the accepted decision before dispatch", async () => {
     mocks.prisma.rssItem.findFirst.mockResolvedValue(rssItem({
       parsedRelease: parsedRelease({ matches: [matchedMedia()] })
     }));
     mocks.prisma.subscription.findMany.mockResolvedValue([
+      subscription({ id: "other-show", mediaTitleId: "other-title", rule: rule({}) }),
       subscription({
         id: "subscription-tv",
         mediaTitleId: "media-title-1",
@@ -219,6 +263,15 @@ describe("evaluateAutoDownloadsForItem", () => {
       itemId: "item-1",
       config
     })).resolves.toEqual(["job-1"]);
+
+    expect(mocks.createDownloadJob).toHaveBeenCalledTimes(1);
+    expect(mocks.createDownloadJob).toHaveBeenCalledWith(expect.objectContaining({
+      subscriptionId: "subscription-tv"
+    }));
+    expect(mocks.prisma.subscriptionMatchDecision.create).toHaveBeenCalledTimes(1);
+    expect(mocks.prisma.subscriptionMatchDecision.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({ subscriptionId: "subscription-tv", accepted: true, reason: "accepted" })
+    });
 
     const order = [
       mocks.createDownloadJob.mock.invocationCallOrder[0],

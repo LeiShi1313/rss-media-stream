@@ -2965,8 +2965,20 @@ input::placeholder {
   display: block;
 }
 
-.rss-feed-error {
+.rss-feed-error,
+.rss-feed-copy .rss-feed-gap {
   color: #fecdd3 !important;
+}
+
+.rss-feed-gap {
+  justify-self: start;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+.rss-feed-copy small {
+  color: var(--muted);
 }
 
 .management-workbench {

@@ -175,6 +175,9 @@ export type FeedDto = {
   pollIntervalSeconds: number;
   enabled: boolean;
   lastPolledAt: string | null;
+  lastNewItemAt: string | null;
+  consecutiveFailures: number;
+  openGapCount: number;
   lastError: string | null;
   deletedAt: string | null;
   itemCount: number;

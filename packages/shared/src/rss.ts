@@ -66,6 +66,42 @@ export function extractRssSourceUrl(item: RssUrlFields, torrentUrl: string): str
   ].find((value) => value && value !== torrentUrl && /^https?:\/\//i.test(value));
 }
 
+export function extractSiteTorrentId(torrentUrl?: string | null, sourceUrl?: string | null): bigint | undefined {
+  const torrent = parseTrackerUrl(torrentUrl);
+  if (torrent) {
+    const { pathname, searchParams } = torrent;
+    const id = trackerId(searchParams.get("id"));
+    const match =
+      (pathname.endsWith("/download.php") ? id : undefined) ??
+      trackerId(pathname.match(/\/torrents?\/download\/(\d+)(?=[./]|$)/)?.[1]) ??
+      trackerId(searchParams.get("tid")) ??
+      (pathname.endsWith("/torrents.php") && searchParams.get("action") === "download" ? id : undefined);
+    if (match !== undefined) return match;
+  }
+
+  const source = parseTrackerUrl(sourceUrl);
+  if (!source) return undefined;
+  if (/\/details[^/]*\.php$/.test(source.pathname)) {
+    const id = trackerId(source.searchParams.get("id"));
+    if (id !== undefined) return id;
+  }
+  return trackerId(source.pathname.match(/\/(?:detail|torrents)\/(\d+)(?=\/|$)/)?.[1]);
+}
+
+function parseTrackerUrl(value?: string | null): URL | undefined {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:" ? url : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function trackerId(value?: string | null): bigint | undefined {
+  return value && value.length <= 18 ? parsePositiveBigInt(value) : undefined;
+}
+
 export function extractRssDownloadSizeBytes(item: RssUrlFields, downloadUrl?: string): bigint | undefined {
   const link = rssLinks(item).find((candidate) =>
     (!downloadUrl || readString(candidate.href) === downloadUrl) &&

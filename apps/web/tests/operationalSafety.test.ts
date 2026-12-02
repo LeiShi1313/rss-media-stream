@@ -46,7 +46,13 @@ describe("operational database safety", () => {
 
     expect(migrationSql).toContain('CREATE TABLE "RssFeed"');
     expect(migrationSql).toContain('CREATE TABLE "RssItem"');
-    expect(migrationSql).not.toMatch(/\b(?:DROP|TRUNCATE)\b/i);
+    expect(migrationSql).not.toMatch(/\bDROP\s+(?:TABLE|COLUMN)\b/i);
+    // This clause keeps existing values and lets new items omit legacy ciphertext.
+    const otherSql = migrationSql
+      .replace('ALTER TABLE "RssItem" ALTER COLUMN "encryptedTorrentUrl" DROP NOT NULL,', "")
+      .replace('DROP INDEX "ParsedRelease_tenantId_mediaType_year_idx";', "")
+      .replace('DROP INDEX "RssItem_tenantId_releaseSignature_idx";', "");
+    expect(otherSql).not.toMatch(/\b(?:DROP|TRUNCATE)\b/i);
   });
 });
 

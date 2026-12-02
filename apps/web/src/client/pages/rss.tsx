@@ -68,13 +68,25 @@ export function RssPage({
           <article className={feed.lastError ? "rss-feed-row error" : "rss-feed-row"} key={feed.id} role="row">
             <div className="rss-feed-copy" role="cell">
               <strong>{feed.name}</strong>
-              {feed.lastError ? (
-                <span className="rss-feed-error">{feed.lastError}</span>
+              {feed.lastError || feed.consecutiveFailures > 0 ? (
+                <span className="rss-feed-error">
+                  {feed.consecutiveFailures > 0 && t("rss.failures", { count: feed.consecutiveFailures })}
+                  {feed.consecutiveFailures > 0 && feed.lastError && " · "}
+                  {feed.lastError === "Feed returned no items" ? t("rss.emptyFeed") : feed.lastError}
+                </span>
               ) : (
                 <span>{feed.hasRequestHeaders ? t("rss.headersConfigured") : t("rss.noRequestHeaders")}</span>
               )}
+              {feed.openGapCount > 0 && (
+                <span className="rss-feed-gap" title={t("rss.gapHint")}>
+                  {t("rss.openGaps", { count: feed.openGapCount })}
+                </span>
+              )}
             </div>
-            <span role="cell">{feed.lastPolledAt ? relativeTime(feed.lastPolledAt) : t("rss.notPolledShort")}</span>
+            <div className="rss-feed-copy" role="cell">
+              <span>{feed.lastPolledAt ? relativeTime(feed.lastPolledAt) : t("rss.notPolledShort")}</span>
+              <small>{t("rss.lastNewItem", { time: feed.lastNewItemAt ? relativeTime(feed.lastNewItemAt) : t("rss.noNewItemTime") })}</small>
+            </div>
             <span role="cell">{formatPollInterval(feed.pollIntervalSeconds)}</span>
             <strong role="cell">{feed.itemCount.toLocaleString()}</strong>
             <code role="cell">{feed.urlPreview ?? t("rss.removedUrl")}</code>

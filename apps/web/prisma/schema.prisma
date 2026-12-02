@@ -245,7 +245,9 @@ model RssFeed {
   pollIntervalSeconds         Int       @default(600)
   enabled                     Boolean   @default(true)
   lastPolledAt                DateTime?
+  lastNewItemAt               DateTime?
   nextAttemptAt               DateTime?
+  consecutiveFailures         Int       @default(0)
   lastError                   String?
   deletedAt                   DateTime?
   createdAt                   DateTime  @default(now())
@@ -253,12 +255,55 @@ model RssFeed {
   tenant                      Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   createdBy                   User      @relation("FeedCreator", fields: [createdByUserId], references: [id])
   items                       RssItem[]
+  pollLogs                    FeedPollLog[]
+  gaps                        FeedGap[]
 
   @@unique([id, tenantId])
   @@index([tenantId, enabled])
   @@index([tenantId, createdAt])
   @@index([urlHash])
   @@index([nextAttemptAt])
+}
+
+model FeedPollLog {
+  id                String   @id @default(cuid())
+  tenantId          String
+  feedId            String
+  startedAt         DateTime
+  durationMs        Int
+  outcome           String   // OK | PARTIAL | EMPTY | FAILED
+  errorCode         String?
+  httpStatus        Int?
+  itemCount         Int      @default(0)
+  createdCount      Int      @default(0)
+  updatedCount      Int      @default(0)
+  unchangedCount    Int      @default(0)
+  skippedCount      Int      @default(0)
+  failedCount       Int      @default(0)
+  minSiteTorrentId  BigInt?
+  maxSiteTorrentId  BigInt?
+  overlapsPrevious  Boolean?
+  feed              RssFeed  @relation(fields: [feedId, tenantId], references: [id, tenantId], onDelete: Cascade)
+
+  @@index([feedId, startedAt])
+}
+
+model FeedGap {
+  id                   String    @id @default(cuid())
+  tenantId             String
+  feedId               String
+  detectedAt           DateTime  @default(now())
+  previousPollAt       DateTime?
+  afterSiteTorrentId   BigInt?   // highest ID known for the feed before the gap
+  beforeSiteTorrentId  BigInt?   // lowest ID in the first window after the gap
+  windowItemCount      Int
+  status               String    @default("OPEN")   // OPEN | FILLED | IGNORED
+  resolvedAt           DateTime?
+  note                 String?
+  feed                 RssFeed   @relation(fields: [feedId, tenantId], references: [id, tenantId], onDelete: Cascade)
+
+  @@index([feedId, status])
+  @@index([tenantId, status, detectedAt])
 }
 
 model RssItem {
@@ -272,11 +317,18 @@ model RssItem {
   dedupeKeyHash       String
   releaseSignature    String?
   rawTitle            String
-  encryptedTorrentUrl String                      @db.Text
+  /// Legacy. No longer written. Read as a fallback until backfill and approved cleanup.
+  encryptedTorrentUrl String?                     @db.Text
+  /// Legacy. No longer written. Read as a fallback until backfill and approved cleanup.
   encryptedSourceUrl  String?                     @db.Text
+  torrentUrl          String?                     @db.Text
+  sourceUrl           String?                     @db.Text
+  siteTorrentId       BigInt?
   publishDate         DateTime?
   sizeBytes           BigInt?
+  /// Deprecated. No longer written. Retained until an approved cleanup.
   rawJsonEncrypted    String?                     @db.Text
+  /// Deprecated. No longer written. Retained until an approved cleanup.
   rawJsonRedacted     Json?
   parseStatus         ParseStatus                 @default(PENDING)
   parseConfidence     Float                       @default(0)
@@ -292,11 +344,11 @@ model RssItem {
   @@unique([feedId, dedupeKeyType, dedupeKeyHash])
   @@index([tenantId, firstSeenAt])
   @@index([tenantId, parseStatus])
-  @@index([tenantId, releaseSignature])
   @@index([tenantId, infoHash])
   @@index([feedId, guidHash])
   @@index([feedId, infoHash])
   @@index([feedId, linkHash])
+  @@index([feedId, siteTorrentId])
 }
 
 model ParsedRelease {
@@ -328,7 +380,6 @@ model ParsedRelease {
 
   @@unique([rssItemId, tenantId])
   @@unique([id, tenantId])
-  @@index([tenantId, mediaType, year])
   @@index([tenantId, title])
 }
 

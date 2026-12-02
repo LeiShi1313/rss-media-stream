@@ -49,19 +49,11 @@ export type ImportedProviderId = {
   source: "mongo_item_imdb" | "mongo_item_douban";
 };
 
-export type PtRssImportRawPayload = {
-  source: "pt_rss";
-  mongoId: PtRssMongoId;
-  visited: PtRssVisitedDocument;
-  item?: PtRssItemDocument;
-};
-
 export type PtRssMapResult =
   | {
     status: "mapped";
     value: {
       item: NormalizedRssItem;
-      rawPayload: PtRssImportRawPayload;
       importedProviderIds: ImportedProviderId[];
     };
   }
@@ -97,12 +89,6 @@ export function mapPtRssJoinedItem(input: {
         torrentUrl,
         publishDate
       }),
-      rawPayload: {
-        source: "pt_rss",
-        mongoId,
-        visited: input.visited,
-        item: input.item
-      },
       importedProviderIds: ptRssProviderIds(input.item)
     }
   };

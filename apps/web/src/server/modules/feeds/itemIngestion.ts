@@ -3,6 +3,7 @@ import {
   extractInfoHash,
   extractRssSourceUrl,
   extractRssTorrentUrl,
+  extractSiteTorrentId,
   normalizeInfoHash,
   parsePositiveBigInt,
   parseRssDate,
@@ -10,10 +11,8 @@ import {
 } from "@rss-media/shared/rss";
 import { buildReleaseSignature } from "@rss-media/shared/releaseSignature";
 import { parseReleaseTitle } from "@rss-media/shared/releaseParser";
-import { stringifyJsonStorageValue } from "@rss-media/shared/json";
-import { redactSecrets } from "@rss-media/shared/redact";
 import { prisma } from "../../db.js";
-import { encryptAead, hmacSecret } from "../../secrets.js";
+import { hmacSecret } from "../../secrets.js";
 import { invalidateMatchesForParsedRelease } from "../media/releaseMatchLedger.js";
 
 export type RssParserItem = {
@@ -49,6 +48,7 @@ export type NormalizedRssItem = {
 
 export type UpsertNormalizedRssItemResult = {
   itemId: string;
+  siteTorrentId: bigint | null;
   created: boolean;
   updated: boolean;
   releaseChanged: boolean;
@@ -82,24 +82,35 @@ export async function upsertNormalizedRssItem(input: {
   tenantId: string;
   feedId: string;
   item: NormalizedRssItem;
-  rawPayload: unknown;
 }): Promise<UpsertNormalizedRssItemResult> {
   const release = parseReleaseTitle(input.item.rawTitle);
   const dedupe = chooseDedupeKey(input.item, release);
-  const safeRaw = safeRawPayload(input.rawPayload);
   const infoHash = input.item.infoHash ? hmacSecret(input.item.infoHash.toLowerCase()) : null;
   const guidHash = input.item.guid ? hmacSecret(input.item.guid) : null;
   const linkHash = hmacSecret(input.item.torrentUrl);
-  const unique = {
-    feedId: input.feedId,
+  const next = {
+    rawTitle: input.item.rawTitle,
+    torrentUrl: input.item.torrentUrl,
+    sourceUrl: input.item.sourceUrl ?? null,
+    siteTorrentId: extractSiteTorrentId(input.item.torrentUrl, input.item.sourceUrl) ?? null,
+    encryptedTorrentUrl: null,
+    encryptedSourceUrl: null,
+    infoHash,
+    guidHash,
+    linkHash,
     dedupeKeyType: dedupe.type,
-    dedupeKeyHash: dedupe.hash
+    dedupeKeyHash: dedupe.hash,
+    releaseSignature: dedupe.releaseSignature ?? null,
+    publishDate: input.item.publishDate,
+    firstSeenAt: input.item.firstSeenAt,
+    sizeBytes: input.item.sizeBytes,
+    parseStatus: "PARSED" as const,
+    parseConfidence: release.parseConfidence
   };
-
   const existing = await findExistingFeedItem({
     feedId: input.feedId,
     tenantId: input.tenantId,
-    unique,
+    unique: { feedId: input.feedId, dedupeKeyType: dedupe.type, dedupeKeyHash: dedupe.hash },
     infoHash,
     guidHash,
     linkHash
@@ -110,7 +121,7 @@ export async function upsertNormalizedRssItem(input: {
       data: {
         tenantId: input.tenantId,
         feedId: input.feedId,
-        ...rssItemData(input.item, dedupe, infoHash, guidHash, linkHash, safeRaw, release),
+        ...next,
         parsedRelease: {
           create: parsedReleaseData(release)
         }
@@ -120,36 +131,29 @@ export async function upsertNormalizedRssItem(input: {
 
     return {
       itemId: createdItem.id,
+      siteTorrentId: next.siteTorrentId,
       created: true,
       updated: false,
       releaseChanged: true
     };
   }
 
-  const previousRelease = await prisma.parsedRelease.findUnique({
-    where: {
-      rssItemId_tenantId: {
-        rssItemId: existing.id,
-        tenantId: input.tenantId
-      }
-    },
-    select: parsedReleaseComparisonSelect()
-  });
+  const previousRelease = existing.parsedRelease;
+  const releaseChanged = !previousRelease || parsedReleaseChanged(previousRelease, release);
+  if (!releaseChanged && !rssItemChanged(existing, next)) {
+    return { itemId: existing.id, siteTorrentId: next.siteTorrentId, created: false, updated: false, releaseChanged: false };
+  }
 
+  const releaseData = releaseChanged ? parsedReleaseData(release) : undefined;
   await prisma.rssItem.update({
     where: { id_tenantId: { id: existing.id, tenantId: input.tenantId } },
     data: {
-      ...rssItemData(input.item, dedupe, infoHash, guidHash, linkHash, safeRaw, release),
-      parsedRelease: {
-        upsert: {
-          create: parsedReleaseData(release),
-          update: parsedReleaseData(release)
-        }
-      }
-    }
+      ...next,
+      ...(releaseData && { parsedRelease: { upsert: { create: releaseData, update: releaseData } } })
+    },
+    select: { id: true }
   });
 
-  const releaseChanged = !previousRelease || parsedReleaseChanged(previousRelease, release);
   if (previousRelease && releaseChanged) {
     await invalidateMatchesForParsedRelease({
       tenantId: input.tenantId,
@@ -160,7 +164,7 @@ export async function upsertNormalizedRssItem(input: {
 
   return {
     itemId: existing.id,
-    created: false,
+    siteTorrentId: next.siteTorrentId,    created: false,
     updated: true,
     releaseChanged
   };
@@ -192,13 +196,25 @@ export function chooseDedupeKey(
   };
 }
 
-export function safeRawPayload(raw: unknown) {
-  const json = stringifyJsonStorageValue(raw);
-  return {
-    rawJsonEncrypted: encryptAead(json),
-    rawJsonRedacted: JSON.parse(redactSecrets(json)) as Prisma.InputJsonValue
-  };
-}
+const rssItemComparisonSelect = {
+  id: true,
+  rawTitle: true,
+  infoHash: true,
+  guidHash: true,
+  linkHash: true,
+  dedupeKeyType: true,
+  dedupeKeyHash: true,
+  releaseSignature: true,
+  torrentUrl: true,
+  sourceUrl: true,
+  siteTorrentId: true,
+  publishDate: true,
+  sizeBytes: true,
+  firstSeenAt: true,
+  parseStatus: true,
+  parseConfidence: true,
+  parsedRelease: { select: parsedReleaseComparisonSelect() }
+} as const;
 
 async function findExistingFeedItem(input: {
   feedId: string;
@@ -214,7 +230,7 @@ async function findExistingFeedItem(input: {
 }) {
   const exact = await prisma.rssItem.findUnique({
     where: { feedId_dedupeKeyType_dedupeKeyHash: input.unique },
-    select: { id: true }
+    select: rssItemComparisonSelect
   });
   if (exact) return exact;
 
@@ -229,36 +245,32 @@ async function findExistingFeedItem(input: {
       OR: stableIdentifiers
     },
     orderBy: { updatedAt: "desc" },
-    select: { id: true }
+    select: rssItemComparisonSelect
   });
 }
 
-function rssItemData(
-  item: NormalizedRssItem,
-  dedupe: DedupeKey,
-  infoHash: string | null,
-  guidHash: string | null,
-  linkHash: string,
-  safeRaw: ReturnType<typeof safeRawPayload>,
-  release: ReturnType<typeof parseReleaseTitle>
-) {
-  return {
-    rawTitle: item.rawTitle,
-    infoHash,
-    guidHash,
-    linkHash,
-    dedupeKeyType: dedupe.type,
-    dedupeKeyHash: dedupe.hash,
-    releaseSignature: dedupe.releaseSignature,
-    encryptedTorrentUrl: encryptAead(item.torrentUrl),
-    encryptedSourceUrl: item.sourceUrl ? encryptAead(item.sourceUrl) : null,
-    publishDate: item.publishDate,
-    firstSeenAt: item.firstSeenAt,
-    sizeBytes: item.sizeBytes,
-    ...safeRaw,
-    parseStatus: "PARSED" as const,
-    parseConfidence: release.parseConfidence
-  };
+type ExistingRssItem = Prisma.RssItemGetPayload<{ select: typeof rssItemComparisonSelect }>;
+type IncomingMetadata = Pick<NormalizedRssItem, "publishDate" | "sizeBytes" | "firstSeenAt">;
+type NextRssItem = Omit<ExistingRssItem, "id" | "parsedRelease" | keyof IncomingMetadata>
+  & IncomingMetadata;
+
+function rssItemChanged(existing: ExistingRssItem, next: NextRssItem) {
+  return existing.torrentUrl === null ||
+    existing.torrentUrl !== next.torrentUrl ||
+    existing.sourceUrl !== next.sourceUrl ||
+    existing.siteTorrentId !== next.siteTorrentId ||
+    existing.rawTitle !== next.rawTitle ||
+    existing.infoHash !== next.infoHash ||
+    existing.guidHash !== next.guidHash ||
+    existing.linkHash !== next.linkHash ||
+    existing.dedupeKeyType !== next.dedupeKeyType ||
+    existing.dedupeKeyHash !== next.dedupeKeyHash ||
+    existing.releaseSignature !== next.releaseSignature ||
+    (next.publishDate !== undefined && existing.publishDate?.getTime() !== next.publishDate.getTime()) ||
+    (next.sizeBytes !== undefined && existing.sizeBytes !== next.sizeBytes) ||
+    (next.firstSeenAt !== undefined && existing.firstSeenAt.getTime() !== next.firstSeenAt.getTime()) ||
+    existing.parseStatus !== next.parseStatus ||
+    existing.parseConfidence !== next.parseConfidence;
 }
 
 function parsedReleaseData(release: ReturnType<typeof parseReleaseTitle>) {

@@ -17,6 +17,7 @@
     "test": "npm run test:node && npm run test:client",
     "test:node": "vitest run",
     "test:client": "vitest run --config vitest.client.config.ts",
+    "backfill:item-urls": "tsx scripts/backfill-item-urls.ts",
     "import:pt-rss": "tsx scripts/import-pt-rss.ts",
     "prisma:seed": "tsx prisma/seed.ts",
     "prisma:generate": "prisma generate --schema prisma/schema.prisma",
