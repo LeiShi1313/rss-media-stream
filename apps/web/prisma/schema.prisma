@@ -344,7 +344,6 @@ model RssItem {
   @@unique([feedId, dedupeKeyType, dedupeKeyHash])
   @@index([tenantId, firstSeenAt])
   @@index([tenantId, parseStatus])
-  @@index([tenantId, releaseSignature])
   @@index([tenantId, infoHash])
   @@index([feedId, guidHash])
   @@index([feedId, infoHash])
@@ -381,7 +380,6 @@ model ParsedRelease {
 
   @@unique([rssItemId, tenantId])
   @@unique([id, tenantId])
-  @@index([tenantId, mediaType, year])
   @@index([tenantId, title])
 }
 
