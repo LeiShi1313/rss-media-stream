@@ -1,5 +1,5 @@
 import type { NormalizedRssItem } from "../src/server/modules/feeds/itemIngestion.js";
-import { decryptAead, encryptAead, hmacSecret } from "../src/server/secrets.js";
+import { encryptAead, hmacSecret } from "../src/server/secrets.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -108,19 +108,22 @@ describe("upsertNormalizedRssItem", () => {
       tenantId: "tenant-1",
       feedId: "feed-1",
       rawTitle: item.rawTitle,
+      torrentUrl: item.torrentUrl,
+      sourceUrl: item.sourceUrl,
+      siteTorrentId: 10n,
+      encryptedTorrentUrl: null,
+      encryptedSourceUrl: null,
       dedupeKeyType: "RELEASE_SIGNATURE",
       parseStatus: "PARSED",
       parsedRelease: { create: { title: "Example Movie", year: 2024, mediaType: "MOVIE" } }
     });
+    expect(JSON.stringify(data, (_key, value) => typeof value === "bigint" ? String(value) : value)).not.toContain("v1:");
     expect(data).not.toHaveProperty("rawJsonEncrypted");
     expect(data).not.toHaveProperty("rawJsonRedacted");
   });
 
-  it("skips an unchanged item in one lookup even with different torrent URL ciphertext", async () => {
-    const previous = await previouslyIngested();
-    const ciphertext = encryptAead(item.torrentUrl);
-    expect(ciphertext).not.toBe(previous.encryptedTorrentUrl);
-    mocks.prisma.rssItem.findUnique.mockResolvedValue({ ...previous, encryptedTorrentUrl: ciphertext });
+  it("skips a migrated item in one lookup when polled again", async () => {
+    mocks.prisma.rssItem.findUnique.mockResolvedValue(await previouslyIngested());
 
     await expect(ingest({ ...item, publishDate: new Date(item.publishDate) })).resolves.toEqual({
       itemId: "item-1", created: false, updated: false, releaseChanged: false
@@ -137,6 +140,35 @@ describe("upsertNormalizedRssItem", () => {
     expect(mocks.invalidateMatchesForParsedRelease).not.toHaveBeenCalled();
   });
 
+  it("migrates legacy URLs in one update without changing the parsed release or its matches", async () => {
+    mocks.prisma.rssItem.findUnique.mockResolvedValue({
+      ...await previouslyIngested(),
+      torrentUrl: null, sourceUrl: null, siteTorrentId: null,
+      encryptedTorrentUrl: encryptAead(item.torrentUrl),
+      encryptedSourceUrl: encryptAead(item.sourceUrl)
+    });
+
+    await expect(ingest()).resolves.toMatchObject({ updated: true, releaseChanged: false });
+    expect(mocks.prisma.rssItem.update).toHaveBeenCalledTimes(1);
+    const { data } = mocks.prisma.rssItem.update.mock.calls[0][0];
+    expect(data).toMatchObject({
+      torrentUrl: item.torrentUrl, sourceUrl: item.sourceUrl, siteTorrentId: 10n,
+      encryptedTorrentUrl: null, encryptedSourceUrl: null
+    });
+    expect(data).not.toHaveProperty("parsedRelease");
+    expect(mocks.invalidateMatchesForParsedRelease).not.toHaveBeenCalled();
+  });
+
+  it("keeps an unextractable ID null and skips the next write", async () => {
+    const noId = { ...item, torrentUrl: "magnet:?xt=urn:btih:abc", sourceUrl: undefined };
+    const row = await previouslyIngested(noId);
+    expect(row).toMatchObject({ siteTorrentId: null, sourceUrl: null });
+    mocks.prisma.rssItem.findUnique.mockResolvedValue(row);
+    await expect(ingest(noId)).resolves.toMatchObject({ updated: false });
+    expect(mocks.prisma.rssItem.update).not.toHaveBeenCalled();
+    expect(mocks.prisma.rssItem.create).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["size", { sizeBytes: 789n }],
     ["publication date", { publishDate: new Date("2025-01-01") }],
@@ -150,11 +182,7 @@ describe("upsertNormalizedRssItem", () => {
 
     expect(mocks.prisma.rssItem.update).toHaveBeenCalledTimes(1);
     const { data } = mocks.prisma.rssItem.update.mock.calls[0][0];
-    if ("sourceUrl" in change) {
-      expect(decryptAead(data.encryptedSourceUrl)).toBe(change.sourceUrl);
-    } else {
-      expect(data).toMatchObject(change);
-    }
+    expect(data).toMatchObject(change);
     expect(data).not.toHaveProperty("parsedRelease");
     expect(data).not.toHaveProperty("rawJsonEncrypted");
     expect(data).not.toHaveProperty("rawJsonRedacted");
@@ -185,7 +213,7 @@ describe("upsertNormalizedRssItem", () => {
     await expect(ingest({ ...item, sizeBytes: undefined, publishDate: undefined, sourceUrl: undefined }))
       .resolves.toMatchObject({ updated: true, releaseChanged: false });
     const { data } = mocks.prisma.rssItem.update.mock.calls[0][0];
-    expect(data.encryptedSourceUrl).toBeNull();
+    expect(data.sourceUrl).toBeNull();
     expect(data.sizeBytes).toBeUndefined();
     expect(data.publishDate).toBeUndefined();
   });

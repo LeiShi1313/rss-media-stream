@@ -273,8 +273,13 @@ model RssItem {
   dedupeKeyHash       String
   releaseSignature    String?
   rawTitle            String
-  encryptedTorrentUrl String                      @db.Text
+  /// Legacy. No longer written. Read as a fallback until backfill and approved cleanup.
+  encryptedTorrentUrl String?                     @db.Text
+  /// Legacy. No longer written. Read as a fallback until backfill and approved cleanup.
   encryptedSourceUrl  String?                     @db.Text
+  torrentUrl          String?                     @db.Text
+  sourceUrl           String?                     @db.Text
+  siteTorrentId       BigInt?
   publishDate         DateTime?
   sizeBytes           BigInt?
   /// Deprecated. No longer written. Retained until an approved cleanup.
@@ -300,6 +305,7 @@ model RssItem {
   @@index([feedId, guidHash])
   @@index([feedId, infoHash])
   @@index([feedId, linkHash])
+  @@index([feedId, siteTorrentId])
 }
 
 model ParsedRelease {

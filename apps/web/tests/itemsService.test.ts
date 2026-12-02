@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import { encryptAead } from "../src/server/secrets.js";
+
 const mocks = vi.hoisted(() => ({
   prisma: {
     rssItem: {
@@ -77,6 +79,23 @@ describe("items service pagination", () => {
       },
       downloadJobs: []
     });
+  });
+
+  it.each(["plaintext", "legacy"])("returns the %s source URL and keeps the torrent URL private", async (storage) => {
+    const sourceUrl = "https://tracker.example/details.php?id=10";
+    const torrentUrl = "https://tracker.example/download.php?id=10&passkey=private";
+    mocks.prisma.rssItem.findMany.mockResolvedValue([{
+      ...rssItem({ id: "item-1" }),
+      torrentUrl: storage === "plaintext" ? torrentUrl : null,
+      encryptedTorrentUrl: encryptAead(torrentUrl),
+      sourceUrl: storage === "plaintext" ? sourceUrl : null,
+      encryptedSourceUrl: storage === "plaintext" ? "stale" : encryptAead(sourceUrl)
+    }]);
+
+    const page = await listItems("tenant-1", { limit: 1 });
+    expect(page.items[0]?.sourceUrl).toBe(sourceUrl);
+    expect(page.items[0]).not.toHaveProperty("torrentUrl");
+    expect(JSON.stringify(page)).not.toContain(torrentUrl);
   });
 
   it("returns items in a page envelope with a cursor when more rows exist", async () => {
@@ -179,6 +198,7 @@ function rssItem(input: {
     tenantId: "tenant-1",
     feed: { id: "feed-1", name: "Feed" },
     rawTitle: `Release ${input.id}`,
+    sourceUrl: null,
     encryptedSourceUrl: null,
     publishDate: null,
     sizeBytes: null,

@@ -5,7 +5,7 @@ import { redactSecrets } from "@rss-media/shared/redact";
 import type { AppConfig } from "../../config.js";
 import { prisma } from "../../db.js";
 import { createDownloaderClient } from "../../downloaders.js";
-import { decryptSecret } from "../../secrets.js";
+import { itemTorrentUrl } from "../items/itemUrls.js";
 import { conflict, forbidden, notFound } from "../../core/errors.js";
 import type { TenantRole } from "../../core/context.js";
 import { isAdminRole } from "../../core/permissions.js";
@@ -146,8 +146,12 @@ export async function sendDownloadJob(jobId: string, config: AppConfig) {
   if (!job) throw notFound("Download job");
 
   try {
-    const torrentUrl = decryptSecret(job.item.encryptedTorrentUrl, config.appSecret);
-    const response = await fetch(torrentUrl);
+    const torrentUrl = itemTorrentUrl(job.item);
+    if (torrentUrl === null) throw new Error("Item has no torrent URL");
+    const response = await fetch(torrentUrl).catch(() => {
+      // Fetch errors can quote the full input URL in their message.
+      throw new Error("Torrent fetch failed");
+    });
     if (!response.ok) {
       throw new Error(`Torrent fetch failed with ${response.status}`);
     }

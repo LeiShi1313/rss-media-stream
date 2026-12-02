@@ -3,6 +3,7 @@ import {
   extractInfoHash,
   extractRssSourceUrl,
   extractRssTorrentUrl,
+  extractSiteTorrentId,
   normalizeInfoHash,
   parsePositiveBigInt,
   parseRssDate,
@@ -11,7 +12,7 @@ import {
 import { buildReleaseSignature } from "@rss-media/shared/releaseSignature";
 import { parseReleaseTitle } from "@rss-media/shared/releaseParser";
 import { prisma } from "../../db.js";
-import { decryptAead, encryptAead, hmacSecret } from "../../secrets.js";
+import { hmacSecret } from "../../secrets.js";
 import { invalidateMatchesForParsedRelease } from "../media/releaseMatchLedger.js";
 
 export type RssParserItem = {
@@ -88,6 +89,11 @@ export async function upsertNormalizedRssItem(input: {
   const linkHash = hmacSecret(input.item.torrentUrl);
   const next = {
     rawTitle: input.item.rawTitle,
+    torrentUrl: input.item.torrentUrl,
+    sourceUrl: input.item.sourceUrl ?? null,
+    siteTorrentId: extractSiteTorrentId(input.item.torrentUrl, input.item.sourceUrl) ?? null,
+    encryptedTorrentUrl: null,
+    encryptedSourceUrl: null,
     infoHash,
     guidHash,
     linkHash,
@@ -114,7 +120,7 @@ export async function upsertNormalizedRssItem(input: {
       data: {
         tenantId: input.tenantId,
         feedId: input.feedId,
-        ...rssItemData(next, input.item),
+        ...next,
         parsedRelease: {
           create: parsedReleaseData(release)
         }
@@ -132,7 +138,7 @@ export async function upsertNormalizedRssItem(input: {
 
   const previousRelease = existing.parsedRelease;
   const releaseChanged = !previousRelease || parsedReleaseChanged(previousRelease, release);
-  if (!releaseChanged && !rssItemChanged(existing, { ...next, sourceUrl: input.item.sourceUrl })) {
+  if (!releaseChanged && !rssItemChanged(existing, next)) {
     return { itemId: existing.id, created: false, updated: false, releaseChanged: false };
   }
 
@@ -140,7 +146,7 @@ export async function upsertNormalizedRssItem(input: {
   await prisma.rssItem.update({
     where: { id_tenantId: { id: existing.id, tenantId: input.tenantId } },
     data: {
-      ...rssItemData(next, input.item),
+      ...next,
       ...(releaseData && { parsedRelease: { upsert: { create: releaseData, update: releaseData } } })
     },
     select: { id: true }
@@ -197,7 +203,9 @@ const rssItemComparisonSelect = {
   dedupeKeyType: true,
   dedupeKeyHash: true,
   releaseSignature: true,
-  encryptedSourceUrl: true,
+  torrentUrl: true,
+  sourceUrl: true,
+  siteTorrentId: true,
   publishDate: true,
   sizeBytes: true,
   firstSeenAt: true,
@@ -241,11 +249,15 @@ async function findExistingFeedItem(input: {
 
 type ExistingRssItem = Prisma.RssItemGetPayload<{ select: typeof rssItemComparisonSelect }>;
 type IncomingMetadata = Pick<NormalizedRssItem, "publishDate" | "sizeBytes" | "firstSeenAt">;
-type NextRssItem = Omit<ExistingRssItem, "id" | "parsedRelease" | "encryptedSourceUrl" | keyof IncomingMetadata>
+type NextRssItem = Omit<ExistingRssItem, "id" | "parsedRelease" | keyof IncomingMetadata>
   & IncomingMetadata;
 
-function rssItemChanged(existing: ExistingRssItem, next: NextRssItem & { sourceUrl?: string }) {
-  return existing.rawTitle !== next.rawTitle ||
+function rssItemChanged(existing: ExistingRssItem, next: NextRssItem) {
+  return existing.torrentUrl === null ||
+    existing.torrentUrl !== next.torrentUrl ||
+    existing.sourceUrl !== next.sourceUrl ||
+    existing.siteTorrentId !== next.siteTorrentId ||
+    existing.rawTitle !== next.rawTitle ||
     existing.infoHash !== next.infoHash ||
     existing.guidHash !== next.guidHash ||
     existing.linkHash !== next.linkHash ||
@@ -256,16 +268,7 @@ function rssItemChanged(existing: ExistingRssItem, next: NextRssItem & { sourceU
     (next.sizeBytes !== undefined && existing.sizeBytes !== next.sizeBytes) ||
     (next.firstSeenAt !== undefined && existing.firstSeenAt.getTime() !== next.firstSeenAt.getTime()) ||
     existing.parseStatus !== next.parseStatus ||
-    existing.parseConfidence !== next.parseConfidence ||
-    (existing.encryptedSourceUrl === null ? null : decryptAead(existing.encryptedSourceUrl)) !== (next.sourceUrl ?? null);
-}
-
-function rssItemData(next: NextRssItem, item: NormalizedRssItem) {
-  return {
-    ...next,
-    encryptedTorrentUrl: encryptAead(item.torrentUrl),
-    encryptedSourceUrl: item.sourceUrl ? encryptAead(item.sourceUrl) : null
-  };
+    existing.parseConfidence !== next.parseConfidence;
 }
 
 function parsedReleaseData(release: ReturnType<typeof parseReleaseTitle>) {

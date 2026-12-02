@@ -6,7 +6,7 @@ import type {
 } from "@rss-media/shared/apiContracts";
 import { prisma } from "../../db.js";
 import { notFound } from "../../core/errors.js";
-import { decryptAead } from "../../secrets.js";
+import { itemSourceUrl } from "./itemUrls.js";
 import {
   legacyKindFromMediaType,
   selectReleaseMatchForPresentation,
@@ -240,7 +240,7 @@ export function serializeItem(
       name: item.feed.name
     },
     rawTitle: item.rawTitle,
-    sourceUrl: item.encryptedSourceUrl ? decryptAead(item.encryptedSourceUrl) : null,
+    sourceUrl: itemSourceUrl(item),
     sizeBytes: item.sizeBytes?.toString() ?? null,
     publishDate: item.publishDate?.toISOString() ?? null,
     firstSeenAt: item.firstSeenAt.toISOString(),
